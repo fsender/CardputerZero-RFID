@@ -131,3 +131,12 @@
 - Final real ordinary MFC1K test: two full 64/64 dumps in about 3.5 seconds each, matching block-for-block. During Dumping the UI exposed 4/16/28/40/52 blocks before completion. Both data regions contained exactly 64 consecutive rows with no sector/key/retry logs and one final summary. SAVE succeeded; persisted JSON's 64 blocks matched both reads. No tag writes were performed.
 - Device left on final package with APPLaunch active, clean dpkg audit, GPIO26 high, EXT5V on, GPIO route selected. Prior capfix1 physical-colour confirmation remains historical; this round did not solicit another colour observation.
 - Evidence: [ordinary MFC Dump report](tests/results/capdump-20261130-123/report.md). Real RF test covers this 1K card; Mini/4K and uncommon access conditions are covered by mocks, not new physical-card tests. No claim of unknown-key recovery attacks or encrypted MFC emulation. No store publication or git commit performed.
+
+## 1.0.5 release and Store PR submission (2026-11-30)
+
+- Source commits: `6cc73de` (code/tests/docs) and `f6cf236` (1.0.5 metadata bump), pushed to `origin/main`.
+- Package: `build/rfid_1.0.5-m5stack1_arm64.deb`; package `rfid`, version `1.0.5`, architecture `arm64`, SHA-256 `853a099d476d6e360355ea6bec5896594cb47793add54e357efd2b55306fde26` (binary `dist/M5CardputerZero-RFID` SHA-256 `0064a46adcc2e3f41f0dcf0b80cd3167c3011eb6085cdf7fa21ec94ab5ead714`).
+- Local prechecks against `CardputerZero/packages` `.github/scripts/install_path_policy.py` and `store_meta_policy.py` passed with zero errors and zero warnings.
+- GitHub Release: https://github.com/mtoolstec/CardputerZero-RFID/releases/tag/v1.0.5 (`rfid_1.0.5-m5stack1_arm64.deb` attached).
+- Store submission (`czdev publish` flow): uploaded `rfid_1.0.5_arm64.deb` to `whywilson/packages` release `czdev-buffer`, retired `rfid_1.0.4_arm64.deb.release.json`, and opened PR https://github.com/CardputerZero/packages/pull/1139 (`publish: rfid 1.0.5`).
+- `Capture Submission to Staging` passed (`https://github.com/CardputerZero/packages/actions/runs/46405924257`). Note: upstream `CardputerZero/packages` `.github/workflows/validate-pr.yml` has a pre-existing workflow-file error on `main` (from PR #1136), so `Validate Package PR` did not run automatically on PR #1139; PR #1139 remains `OPEN` awaiting upstream workflow fix/manual merge (or submission via `https://dev.cardputer.cc/`, whose `process-web-submission.yml` workflow is unaffected).
