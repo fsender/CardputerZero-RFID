@@ -145,13 +145,13 @@ cd projects/RFID
 python3 tools/package_deb.py --maintainer "yourname <you@example.com>"
 ```
 
-Output: `build/rfid_1.0.4-m5stack1_arm64.deb` (version from `app-builder.json`).
+Output: `build/rfid_1.0.5-m5stack1_arm64.deb` (version from `app-builder.json`).
 
 Install through apt so missing runtime dependencies are downloaded:
 
 ```bash
-scp build/rfid_1.0.4-m5stack1_arm64.deb <user>@<device-ip>:/tmp/
-ssh <user>@<device-ip> "sudo apt-get update && sudo apt-get install -y /tmp/rfid_1.0.4-m5stack1_arm64.deb"
+scp build/rfid_1.0.5-m5stack1_arm64.deb <user>@<device-ip>:/tmp/
+ssh <user>@<device-ip> "sudo apt-get update && sudo apt-get install -y /tmp/rfid_1.0.5-m5stack1_arm64.deb"
 ```
 
 The package declares Python 3.9+, `libinput10`, `libxkbcommon0`, `libudev1`,
