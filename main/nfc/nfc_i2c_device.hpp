@@ -159,8 +159,33 @@ public:
         std::function<bool(std::vector<uint8_t>&,uint8_t&)> select;
         std::function<bool(const std::string&)> unlock;
         std::function<bool(uint8_t,uint8_t*)> read_plain;
+        // Optional protocol seams for deterministic fake-card tests. Real SPI
+        // adapters leave these empty and use the shared Crypto1/parity engine.
+        std::function<bool(uint8_t,uint8_t,const std::array<uint8_t,6>&,
+                           const std::vector<uint8_t>&,Crypto1Local&)> authenticate;
+        std::function<bool(Crypto1Local&,uint8_t,std::array<uint8_t,16>&)> read_encrypted;
+        std::function<std::string(const std::string&,uint8_t)> detect_magic;
     };
     void set_st25r_backend(St25rBackend backend) { st25r_backend_ = std::move(backend); }
+
+    // Bus-independent ST25R MFC reader. SPI supplies register/FIFO/selection
+    // callbacks; unlike dumpCard this entry point does not require an I2C fd.
+    // Failed blocks retain their index as empty strings. True means every
+    // block was read; masked, unverified trailer keys are never invented.
+    bool read_mfc_dump(const std::string &uid_hint,
+                       const std::string &tag_type,
+                       const std::vector<std::string> *keys,
+                       std::string *magic_type,
+                       std::vector<std::string> &lines,
+                       const std::function<void(const std::string&)> &progress,
+                       std::string *error)
+    {
+        lines.clear();
+        if (magic_type) magic_type->clear();
+        if (error) error->clear();
+        return dumpNFCUnitMFC(uid_hint, tag_type, keys, magic_type, lines,
+                              &progress, error);
+    }
 
     I2cGroveNfcDevice() = default;
     ~I2cGroveNfcDevice() { close(); }
@@ -2760,6 +2785,8 @@ private:
                                 const std::vector<uint8_t> &uid,
                                 Crypto1Local &crypto)
     {
+        if (st25r_backend_.authenticate)
+            return st25r_backend_.authenticate(auth_cmd, block, key, uid, crypto);
         auto &hexlog = NfcHexLog::get();
         char auth_label[32];
         std::snprintf(auth_label, sizeof(auth_label), "MFC-AUTH blk%02X cmd%02X", block, auth_cmd);
@@ -2905,6 +2932,8 @@ private:
 
     bool st25r_mfc_read_block(Crypto1Local &crypto, uint8_t block, std::array<uint8_t, 16> &out)
     {
+        if (st25r_backend_.read_encrypted)
+            return st25r_backend_.read_encrypted(crypto, block, out);
         uint8_t rx_len = 16;
         uint8_t rx[16] = {0};
         const uint8_t cmd[2] = {0x30, block};
@@ -3063,6 +3092,13 @@ private:
                                     bool *exchange_ok = nullptr,
                                     const char **read_mode = nullptr)
     {
+        if (st25r_backend_.read_plain) {
+            const bool ok = st25r_backend_.read_plain(block, out.data());
+            if (exchange_ok) *exchange_ok = ok;
+            if (observed_rx_len) *observed_rx_len = ok ? 16 : 0;
+            if (read_mode) *read_mode = "backend";
+            return ok;
+        }
         bool any_exchange = false;
         uint8_t last_rx_len = 0;
         const char *last_mode = "none";
@@ -3381,6 +3417,8 @@ private:
                                         uint8_t current_sak = 0xFF,
                                         bool use_current_selection = false)
     {
+        if (st25r_backend_.detect_magic)
+            return st25r_backend_.detect_magic(selected_uid, current_sak);
         (void)current_sak;
         (void)use_current_selection;
         auto &hexlog = NfcHexLog::get();
@@ -3932,35 +3970,50 @@ private:
         }
 
         const int sector_count = mfc_sector_count_from_sak_tag(sak, tag_type);
-        const int block_count = (sector_count == 40) ? 256 : (sector_count == 5 ? 20 : 64);
+        if (!is_mifare_classic_family_sak(sak)) {
+            if (error) *error = "Selected card is not MIFARE Classic";
+            st25r_write_reg(0x02, 0x80);
+            return false;
+        }
+        const int block_count = sector_count <= 32 ? sector_count * 4 : 128 + (sector_count - 32) * 16;
+        out_lines.assign(static_cast<size_t>(block_count), std::string());
+        auto emit = [&](const std::string &line) {
+            if (progress && *progress) (*progress)(line);
+        };
         auto format_mfc_block_line = [&](int block, const std::array<uint8_t, 16> &data) {
             char prefix[8];
             std::snprintf(prefix, sizeof(prefix), "%02d:", block);
             return std::string(prefix) + hex_compact(data.data(), data.size());
         };
+        auto finish = [&](const std::string &reason) {
+            st25r_write_reg(0x02, 0x80);
+            const int read = static_cast<int>(std::count_if(out_lines.begin(), out_lines.end(),
+                [](const std::string &line) { return !line.empty(); }));
+            const bool complete = read == block_count && reason.empty();
+            const std::string summary = std::string(complete ? "OK " : "ERR incomplete ") +
+                std::to_string(read) + "/" + std::to_string(block_count) + " blocks" +
+                (reason.empty() ? "" : "; " + reason);
+            emit(summary);
+            if (error) *error = complete ? "" : summary;
+            return complete;
+        };
 
         const std::string detected_magic = st25r_detect_magic_type(selected_uid, sak, true);
         if (magic_type) *magic_type = detected_magic;
         if (!detected_magic.empty()) {
-            out_lines.assign(static_cast<size_t>(block_count), std::string());
-            bool any_ok = false;
             for (int block = 0; block < block_count; ++block) {
                 std::array<uint8_t, 16> data{};
                 if (st25r_mfc_read_plain_block(static_cast<uint8_t>(block), data)) {
                     out_lines[static_cast<size_t>(block)] = format_mfc_block_line(block, data);
-                    if (progress && *progress) (*progress)(out_lines[static_cast<size_t>(block)]);
-                    any_ok = true;
+                    emit(out_lines[static_cast<size_t>(block)]);
                 }
             }
-            if (any_ok) {
-                st25r_write_reg(0x02, 0x80);
-                return true;
-            }
-            if (detected_magic == "Gen1A") {
-                st25r_write_reg(0x02, 0x80);
-                if (error) *error = "Gen1A detected but read failed";
-                return false;
-            }
+            if (std::all_of(out_lines.begin(), out_lines.end(),
+                            [](const std::string &line) { return !line.empty(); }))
+                return finish("");
+            if (detected_magic == "Gen1A") return finish("Gen1A read failed");
+            // Preserve successful plain reads, filling only missing blocks by
+            // authentication. Partial magic reads must never become Dump ready.
         }
 
         static const std::array<std::array<uint8_t, 6>, 22> common_keys = {{
@@ -3987,138 +4040,119 @@ private:
             {{0xFA, 0xFA, 0xFA, 0xFA, 0xFA, 0xFA}},
             {{0xFB, 0xFB, 0xFB, 0xFB, 0xFB, 0xFB}},
         }};
-        std::vector<std::array<uint8_t, 6>> auth_keys(common_keys.begin(), common_keys.end());
+        // User keys first; built-ins are fallbacks, with exact 6-byte parsing.
+        std::vector<std::array<uint8_t, 6>> auth_keys;
         append_external_mfc_keys(auth_keys, mfc_key_hex);
+        for (const auto &key : common_keys)
+            if (std::find(auth_keys.begin(), auth_keys.end(), key) == auth_keys.end())
+                auth_keys.push_back(key);
 
         struct SectorAuthPlan {
             bool valid = false;
             uint8_t auth_cmd = 0x60;
             std::array<uint8_t, 6> key{};
         };
-        std::vector<SectorAuthPlan> sector_auth(static_cast<size_t>(sector_count));
-
+        std::vector<std::array<SectorAuthPlan, 2>> verified_keys(static_cast<size_t>(sector_count));
+        bool card_changed = false;
         bool any_auth_ok = false;
-        int first_failed_sector = -1;
-
-        auto select_same_card = [&](std::vector<uint8_t> &sector_uid, uint8_t &sector_sak) {
-            sector_uid.clear();
-            sector_sak = 0;
-            if (!st25r_nfca_select_uid(sector_uid, sector_sak)) return false;
-            const std::string sector_uid_hex = hex_compact(sector_uid.data(), sector_uid.size());
-            return sector_uid_hex == selected_uid;
-        };
-
-        auto authenticate_after_select = [&](uint8_t auth_cmd,
-                                             int trailer_block,
-                                             const std::array<uint8_t, 6> &key,
+        auto authenticate_after_select = [&](int sector, const SectorAuthPlan &plan,
                                              Crypto1Local &crypto) {
+            if (card_changed) return false;
             std::vector<uint8_t> sector_uid;
             uint8_t sector_sak = 0;
-            if (!select_same_card(sector_uid, sector_sak)) return false;
-            return st25r_mfc_authenticate(auth_cmd, static_cast<uint8_t>(trailer_block), key, sector_uid, crypto);
+            if (!st25r_nfca_select_uid(sector_uid, sector_sak)) return false;
+            if (hex_compact(sector_uid.data(), sector_uid.size()) != selected_uid ||
+                normalize_mifare_classic_sak(sector_sak) != normalize_mifare_classic_sak(sak)) {
+                card_changed = true;
+                return false;
+            }
+            const bool ok = st25r_mfc_authenticate(plan.auth_cmd,
+                static_cast<uint8_t>(mfc_sector_trailer_block(sector)), plan.key, sector_uid, crypto);
+            if (ok) {
+                any_auth_ok = true;
+                verified_keys[static_cast<size_t>(sector)][plan.auth_cmd == 0x61 ? 1 : 0] = plan;
+            }
+            return ok;
         };
 
-        // Phase 1: probe each sector with the key list and remember usable auth mode/key.
-        for (int sector = 0; sector < sector_count; ++sector) {
-            const int trailer_block = mfc_sector_trailer_block(sector);
-
-            for (const auto &k : auth_keys) {
-                Crypto1Local probe_crypto;
-                if (authenticate_after_select(0x60, trailer_block, k, probe_crypto)) {
-                    sector_auth[static_cast<size_t>(sector)] = {true, 0x60, k};
-                    any_auth_ok = true;
-                    break;
-                }
-                if (authenticate_after_select(0x61, trailer_block, k, probe_crypto)) {
-                    sector_auth[static_cast<size_t>(sector)] = {true, 0x61, k};
-                    any_auth_ok = true;
-                    break;
-                }
-            }
-
-            if (!sector_auth[static_cast<size_t>(sector)].valid && first_failed_sector < 0) {
-                first_failed_sector = sector;
-            }
-        }
-
-        out_lines.assign(static_cast<size_t>(block_count), std::string());
-        bool any_block_ok = false;
-
-        // Phase 2: read each sector only after a valid key/auth mode has been found.
-        for (int sector = 0; sector < sector_count; ++sector) {
-            const auto &plan = sector_auth[static_cast<size_t>(sector)];
-            if (!plan.valid) continue;
-
+        const auto diagnostic = [](const std::string &text) {
+            NfcHexLog::get().log_event("MFC-DUMP", text.c_str());
+        };
+        for (int sector = 0; sector < sector_count && !card_changed; ++sector) {
+            // Keep transport/auth diagnostics in Ctrl+L, out of the block stream.
+            diagnostic("sector " + std::to_string(sector + 1) + "/" + std::to_string(sector_count));
             const int first_block = mfc_sector_first_block(sector);
             const int sector_blocks = mfc_sector_block_count(sector);
-            const int trailer_block = mfc_sector_trailer_block(sector);
-
+            SectorAuthPlan plan;
             Crypto1Local crypto;
-            if (!authenticate_after_select(plan.auth_cmd, trailer_block, plan.key, crypto)) {
+            bool session = false;
+            size_t attempts = 0;
+            auto find_key = [&](int wanted_block, bool require_read,
+                                std::array<uint8_t, 16> &data) {
+                // Try both auth modes because data/trailer permissions can differ.
+                // Every failed read invalidates cipher state before another try.
+                for (const auto &key : auth_keys) {
+                    for (uint8_t command : {uint8_t(0x60), uint8_t(0x61)}) {
+                        if (card_changed) return false;
+                        const SectorAuthPlan candidate{true, command, key};
+                        if (require_read && plan.valid && candidate.auth_cmd == plan.auth_cmd &&
+                            candidate.key == plan.key) continue; // same key already retried
+                        ++attempts;
+                        if (attempts == 1 || attempts % 8 == 0)
+                            diagnostic("sector " + std::to_string(sector + 1) +
+                                " key attempt " + std::to_string(attempts));
+                        if (!authenticate_after_select(sector, candidate, crypto)) continue;
+                        if (require_read && !st25r_mfc_read_block(crypto,
+                                static_cast<uint8_t>(wanted_block), data)) continue;
+                        plan = candidate;
+                        session = true;
+                        return true;
+                    }
+                }
+                session = false;
+                return false;
+            };
+            std::array<uint8_t, 16> unused{};
+            if (!find_key(first_block, false, unused)) {
+                diagnostic("sector " + std::to_string(sector) + ": no verified key");
                 continue;
             }
 
-            for (int i = 0; i < sector_blocks; ++i) {
+            for (int i = 0; i < sector_blocks && !card_changed; ++i) {
                 const int block = first_block + i;
+                if (!out_lines[static_cast<size_t>(block)].empty()) continue;
                 std::array<uint8_t, 16> data{};
-                if (st25r_mfc_read_block(crypto, static_cast<uint8_t>(block), data)) {
-                    out_lines[static_cast<size_t>(block)] = format_mfc_block_line(block, data);
-                    if (progress && *progress) (*progress)(out_lines[static_cast<size_t>(block)]);
-                    any_block_ok = true;
+                bool read_ok = false;
+                for (int retry = 0; retry < 2 && !read_ok && !card_changed; ++retry) {
+                    if (!session) session = authenticate_after_select(sector, plan, crypto);
+                    if (!session) continue;
+                    read_ok = st25r_mfc_read_block(crypto, static_cast<uint8_t>(block), data);
+                    if (!read_ok) session = false;
                 }
-            }
-
-        }
-
-        // Post-process: replace zero trailer keys with authenticated key
-        for (int sector = 0; sector < sector_count; ++sector) {
-            const auto &plan = sector_auth[static_cast<size_t>(sector)];
-            if (!plan.valid) continue;
-            const int tb = mfc_sector_trailer_block(sector);
-            if (tb < 0 || (size_t)tb >= out_lines.size()) continue;
-            const std::string &line = out_lines[static_cast<size_t>(tb)];
-            if (line.empty() || line.size() < 35) continue;
-            // Trailer format: "NN: AAAAAAAAAAAA XX XX XX XX KKKKKKKKKKKK"
-            // Key A at offset 3-14, Key B at offset 21-32 (after access bits)
-            std::string key_a_hex, key_b_hex;
-            for (int i = 0; i < 6; i++) {
-                char h[3];
-                std::snprintf(h, sizeof(h), "%02X", plan.key[i]);
-                key_a_hex += h;
-                key_b_hex += h;
-            }
-            // Check if key A portion is all zeros → replace
-            std::string trailer = line;
-            std::string old_keyA = trailer.substr(3, 12);
-            if (old_keyA == "000000000000") {
-                trailer.replace(3, 12, (plan.auth_cmd == 0x60) ? key_a_hex : "000000000000");
-            }
-            std::string old_keyB = trailer.substr(23, 12);
-            if (old_keyB == "000000000000") {
-                trailer.replace(23, 12, (plan.auth_cmd == 0x61) ? key_b_hex : "000000000000");
-            }
-            out_lines[static_cast<size_t>(tb)] = trailer;
-        }
-
-        st25r_write_reg(0x02, 0x80);
-        if (!any_block_ok) {
-            if (error) {
-                if (!any_auth_ok) {
-                    if (first_failed_sector >= 0) {
-                        char msg[96];
-                        std::snprintf(msg, sizeof(msg), "MFC auth failed on sector %d (common keys exhausted)", first_failed_sector);
-                        *error = msg;
-                    } else {
-                        *error = "MFC auth failed (common keys exhausted)";
+                if (!read_ok && !card_changed) read_ok = find_key(block, true, data);
+                if (!read_ok) {
+                    session = false;
+                    diagnostic("block " + std::to_string(block) + ": unreadable");
+                    continue;
+                }
+                if (i == sector_blocks - 1) {
+                    // Restore only masked fields whose exact keys authenticated.
+                    // Work on bytes before adding a variable-width decimal index
+                    // so trailers >= block 100 cannot shift their key offsets.
+                    for (size_t kb = 0; kb < 2; ++kb) {
+                        const auto &known = verified_keys[static_cast<size_t>(sector)][kb];
+                        const size_t offset = kb == 0 ? 0 : 10;
+                        if (known.valid && std::all_of(data.begin() + offset, data.begin() + offset + 6,
+                                                     [](uint8_t value) { return value == 0; }))
+                            std::copy(known.key.begin(), known.key.end(), data.begin() + offset);
                     }
-                } else {
-                    *error = "MFC read failed after auth";
                 }
+                out_lines[static_cast<size_t>(block)] = format_mfc_block_line(block, data);
+                emit(out_lines[static_cast<size_t>(block)]);
             }
-            return false;
         }
-
-        return true;
+        return finish(card_changed ? "Card UID/type changed, rescan card" :
+                      (!any_auth_ok ? "MFC authentication failed (dictionary exhausted)" : ""));
     }
 
     bool dumpNFCUnitISO15693(const std::string &uid_hint,

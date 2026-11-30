@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nfc_models.hpp"
+#include "hal/hal_cap_power.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -580,7 +581,7 @@ public:
         struct dirent *entry = nullptr;
         while ((entry = readdir(d)) != nullptr) {
             const std::string name(entry->d_name);
-            if (!starts_with(name, "spidev")) continue;
+            if (!starts_with(name, "spidev") || name == "spidev0.0") continue; // LCD CS
             TransportEndpoint ep;
             ep.kind      = TransportKind::SpiBus;
             ep.path      = std::string("/dev/") + name;
@@ -701,7 +702,9 @@ public:
 
     static bool set_ext_5v(bool enabled)
     {
-        return set_power_rail("/sys/class/leds/ext_5v_out/brightness", enabled);
+        // CAP can hold the shared LCD SPI bus when its supply is removed.
+        return set_power_rail("/sys/class/leds/ext_5v_out/brightness",
+                              rfid_board::retain_ext_supply(enabled));
     }
 
     static bool set_ext_usb_route(bool enabled)

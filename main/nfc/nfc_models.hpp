@@ -79,6 +79,7 @@ enum class AttackMethod {
     BasicAuthRead,
     Darkside,
     Hardnested,
+    AutoPwn,
 };
 
 enum class AttackStatus {
@@ -124,6 +125,7 @@ inline const char *to_string(AttackMethod value)
     case AttackMethod::BasicAuthRead: return "basic_auth_read";
     case AttackMethod::Darkside: return "darkside";
     case AttackMethod::Hardnested: return "hardnested";
+    case AttackMethod::AutoPwn: return "autopwn";
     default: return "none";
     }
 }
@@ -192,6 +194,7 @@ inline AttackMethod attack_method_from_string(const std::string &value)
     if (value == "basic_auth_read") return AttackMethod::BasicAuthRead;
     if (value == "darkside") return AttackMethod::Darkside;
     if (value == "hardnested") return AttackMethod::Hardnested;
+    if (value == "autopwn") return AttackMethod::AutoPwn;
     return AttackMethod::None;
 }
 

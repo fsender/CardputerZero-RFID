@@ -7,7 +7,7 @@ NFC tags across multiple hardware devices.
 
 ## Hardware and release scope
 
-- **M5 NFC CAP (SPI):** Gen1A dump and Saved writes; Gen1A checks command/data ACKs and skips read-back verification. NTAG JSON emulation and MFKey32 capture are supported. Encrypted MFC 1K emulation is experimental and disabled by default.
+- **M5 NFC CAP (SPI):** authenticated MIFARE Classic Mini/1K/4K Dump using the shared NFC Unit Crypto1 engine, plus Gen1A, Type 2 (NTAG/Ultralight) and ISO15693 read paths. Ordinary MFC uses enabled user/key-file entries, cached keys and built-in defaults; unknown keys or denied blocks leave explicit partial results and do not enable complete-dump Save. Masked trailer keys are restored only when that exact key authenticated; a full readable-memory Dump does not prove both A/B keys are known. Saved writes retain the Gen1A ACK-only path. NTAG JSON emulation and MFKey32 capture are supported. Encrypted MFC 1K emulation is experimental and disabled by default.
 - **M5 NFC Unit / GroveNFC (IIC):** reader, dump, writer and listener support depends on the detected chip and card protocol.
 - **PN532 / PN532Killer (USB/UART):** authenticated reads and protocol tools; Killer adds firmware-backed slots and capture capabilities.
 - **UHF reader (USB):** inventory and bank capture with explicit partial/error status.
@@ -18,7 +18,11 @@ See [FEATURE_MATRIX.md](FEATURE_MATRIX.md) for per-device details. A visible UID
 
 ### Read Tab
 - **Scan tags** — detect ISO14443A (MFC/NTAG/MFU), ISO15693, UHF in field
-- **Dump** — read all memory blocks (sector-level for MFC with key auth)
+- **Dump** — read all memory blocks (sector-level for MFC with key auth). With USB/UART PN532Killer and a normal MFC card, the menu runs the bundled pn532-python AutoPwn engine: enabled/saved/default keys, Darkside seed recovery when needed, Staticnested and bounded ordinary Nested, block reads, then an independent full reread. Recovered keys are restored in trailers. Only matching, complete reads show **Dump ready** and enable Save; partial results retain explicit unreadable blocks and diagnostics. Gen1A keeps the existing backdoor reader.
+- **Opposite-key trailer recovery** — before firmware acquisition and block reads, known A/B keys are used to try the other trailer field with reset/selection retries. Candidates need authentication plus a readable trailer. When access conditions make B readable data, two independent A-authenticated reads must agree; B is then retained as data without claiming it can authenticate. Newly learned keys are reused across unresolved sectors. Existing CLI-recovered keys can be added to the device key library; they are never embedded in the app package.
+- **Small-screen AutoPwn progress** — a fixed stage/target/count card and progress bar replace terminal chatter. The five-row log keeps short stage results, collection retries and errors; raw keys and 64 block hex rows do not scroll through the Read view.
+- **Hardnested on CardputerZero** — the upstream solver needs more than 1 GiB RAM; this board has about 352 MiB. The menu performs **firmware-only nonce collection**, retries failed/short captures up to five calls per target, merges validated partial records, and requires at least 1500 unique pairs plus 256/256 first-byte coverage. Host collection and host fallback are disabled. The UI reports each target and a final **FW capture: N/M targets complete** summary. A failed post-capture identity check uses the remaining retry budget. This collection-only path never starts a solver or displays a solver RAM error; missing keys still keep the dump partial.
+- **Live CAP/NFC Unit MFC Dump** — publish each block as it is read. Authentication and retry details stay in Ctrl+L; the data view contains consecutive block rows and a final result. A new Dump replaces the previous output. Failed reads retry internally; incomplete data remains explicitly failed.
 - **Save** — persist scanned dump to local storage
 - **Hex log** — Ctrl+L toggles full TX/RX frame log overlay
 - **Auto-detect** card type and display ATQA/SAK/UID
@@ -110,20 +114,29 @@ to verify the ISO15693 profile.
 
 Local captures in `tests/results/` and generated build output are excluded from Git.
 Panel recovery reads the inversion mode from the board firmware and restores it
-at startup, after CAP operations, and on clean exit. The original intermittent
-mode change remains under investigation; recovery is not evidence of its cause.
+at startup, after CAP operations, and on clean exit. CAP initialization keeps
+GPIO26 POWER_EN high, uses GPIO routing for NFC and the system EXT5V LED
+interface, and leaves GPIO22 to the kernel on `/dev/spidev0.2`. Once CAP setup
+starts, its shared SPI supply is retained through disconnect, page changes and
+exit; the launcher's original GPIO/USB route is restored on clean exit. The LCD's
+`/dev/spidev0.0` is excluded from NFC discovery and rejected by the NFC driver.
+These changes remove known supply/CS hazards. The reported physical colour
+inversion still requires a device retest; panel recovery alone does not establish
+its cause.
 
 ## Build
 
 ```bash
 cd projects/RFID
 CardputerZero=y scons -j4
+bash tools/build_autopwn.sh
 ```
 
 Output:
 
 - `dist/M5CardputerZero-RFID` — main app binary
 - `dist_mfkey/mfkey32v2`, `dist_mfkey/mfkey64`, `dist_mfkey/staticnested` — helper tools
+- `dist_autopwn/` — self-contained MFC recovery engine, pure Python dependencies, ARM64 solvers and resources; installed under the app's `autopwn/` directory. Requires system Python 3.9 or newer; no pip setup is needed.
 
 ## Package as .deb
 
@@ -132,14 +145,36 @@ cd projects/RFID
 python3 tools/package_deb.py --maintainer "yourname <you@example.com>"
 ```
 
-Output: `build/rfid_1.0.3-1_arm64.deb`
+Output: `build/rfid_1.0.4-m5stack1_arm64.deb` (version from `app-builder.json`).
 
-Install:
+Install through apt so missing runtime dependencies are downloaded:
 
 ```bash
-scp build/rfid_1.0.3-1_arm64.deb pi@<device-ip>:/tmp/
-ssh pi@<device-ip> "sudo dpkg -i /tmp/rfid_1.0.3-1_arm64.deb"
+scp build/rfid_1.0.4-m5stack1_arm64.deb <user>@<device-ip>:/tmp/
+ssh <user>@<device-ip> "sudo apt-get update && sudo apt-get install -y /tmp/rfid_1.0.4-m5stack1_arm64.deb"
 ```
+
+The package declares Python 3.9+, `libinput10`, `libxkbcommon0`, `libudev1`,
+`libgcc-s1`, `libstdc++6` (>= 12) and `libc6` (>= 2.38). The current ARM64
+binaries require `GLIBC_2.38` and `GLIBCXX_3.4.30`; use a compatible system
+such as Debian Trixie. apt also resolves these libraries' own dependencies.
+CardputerZeroOS Store uses apt and honors the same `Depends` field. Internet
+access and working apt sources are required if dependencies are missing.
+`dpkg -i` alone does not download them; after a dependency failure, use
+`sudo apt-get --fix-broken install` to finish installation.
+
+If RFID exits immediately, run the executable from a terminal and check for
+missing shared libraries:
+
+```bash
+ldd /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID
+/usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID
+```
+
+A previous package omitted `libinput10`, producing `libinput.so.10: cannot
+open shared object file`. On an existing installation, repair with
+`sudo apt-get install libinput10`. New packages include the dependency;
+the corrected package must be published before Store users receive this fix.
 
 ## APPLaunch Integration
 

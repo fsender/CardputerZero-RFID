@@ -23,6 +23,20 @@ TOOL_BINARY_DIR_CANDIDATES = [
     "dist_mfkey",
 ]
 
+# System packages, resolved by apt when installing the .deb (including in
+# CardputerZeroOS Store). Do not bundle copies of these shared libraries.
+# Keep in sync with ELF NEEDED/version requirements of the app and solvers:
+# GLIBC_2.38 and GLIBCXX_3.4.30 require libc6 >= 2.38 and GCC 12's runtime.
+RUNTIME_DEPENDENCIES = (
+    "python3 (>= 3.9)",
+    "libc6 (>= 2.38)",
+    "libstdc++6 (>= 12)",
+    "libgcc-s1",
+    "libinput10",
+    "libxkbcommon0",
+    "libudev1",
+)
+
 
 def fail(msg: str, code: int = 1) -> int:
     print(f"[RFID][pack] ERROR: {msg}", file=sys.stderr)
@@ -161,6 +175,13 @@ def create_package(
             ignore=shutil.ignore_patterns(".DS_Store"),
         )
 
+    # Complete MFC recovery engine and ARM64 solvers, built by build_autopwn.sh.
+    autopwn_src = project_root / "dist_autopwn"
+    if not (autopwn_src / "script" / "rfid_autopwn.py").is_file():
+        raise RuntimeError("Missing AutoPwn bundle; run bash tools/build_autopwn.sh first")
+    shutil.copytree(autopwn_src, app_install_dir / "autopwn", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
     # ── Default emulator dumps for Reset to default ───────────────────────────
     config_defaults_src = project_root / "config" / "defaults"
     if config_defaults_src.exists():
@@ -188,6 +209,7 @@ def create_package(
         f"Package: {package_name}\n"
         f"Version: {version}\n"
         "Architecture: arm64\n"
+        f"Depends: {', '.join(RUNTIME_DEPENDENCIES)}\n"
         f"Maintainer: {maintainer}\n"
         "Original-Maintainer: m5stack <m5stack@m5stack.com>\n"
         "Section: APPLaunch\n"

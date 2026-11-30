@@ -326,6 +326,7 @@ private:
     // Read tab scan log
     std::vector<std::string> scan_log_lines_;
     int log_scroll_offset_ = 0;
+    bool mfc_progress_mode_prev_ = false;
     std::vector<nfc_app::NfcDeviceService::UhfTableRow> uhf_table_rows_;
     bool uhf_show_ascii_ = false;
     int uhf_table_scroll_offset_ = 0;
@@ -549,9 +550,9 @@ private:
     int read_log_visible_lines() const
     {
         const auto scan = service_.scan_state();
-        if (!scan.has_result) return 8;  // match visible_lines=log_h/LOG_LINE_H
-        const auto endpoint = service_.current_endpoint();
-        return (endpoint.kind == nfc_app::TransportKind::I2cBus) ? 7 : 8;
+        const bool progress_visible = scan.mfc_progress.visible &&
+            (scan.running || scan.status != "Dump ready");
+        return progress_visible ? 5 : 8;  // Completed dumps use the normal full-height view.
     }
 
     int read_uhf_visible_rows() const
@@ -1514,8 +1515,8 @@ private:
                 if (!service_.can_dump_last_scan(&dump_error)) {
                     ui_message_ = dump_error;
                 } else {
-                    scan_log_lines_.push_back("> Dump card...");
                     if (service_.start_dump_last_scan()) {
+                        reset_dump_log();
                         ui_message_ = "Dumping...";
                     } else {
                         ui_message_ = "Dump start failed";
@@ -1892,7 +1893,13 @@ private:
 
     void sync_ext_usb_power()
     {
-        const bool want_usb = current_tab_ == Tab::Read;
+        const auto endpoint = service_.current_endpoint();
+        if (endpoint.kind == nfc_app::TransportKind::SpiBus) {
+            // Selecting CAP must not first cut its supply while releasing USB.
+            rfid_board::cap_supply_retained().store(true);
+        }
+        const bool want_usb = current_tab_ == Tab::Read &&
+            endpoint.kind == nfc_app::TransportKind::UsbSerial;
         (void)set_ext_usb_power(want_usb);
     }
 
@@ -2611,14 +2618,32 @@ private:
         }
         if (verb_upper == "DUMP") {
             current_tab_ = Tab::Read;
-            if (service_.start_dump_last_scan()) emit_ok("dump started");
-            else emit_err("dump failed to start");
+            if (service_.start_dump_last_scan()) {
+                reset_dump_log();
+                modal_ = Modal::None;
+                emit_ok("dump started");
+                render_all();
+            } else emit_err("dump failed to start");
             return;
         }
         if (verb_upper == "READ_RESULT") {
             const auto scan = service_.scan_state();
             std::ostringstream out;
             out << "running=" << scan.running << " status=" << scan.status << " error=" << scan.error;
+            const auto &progress = scan.mfc_progress;
+            const nlohmann::json progress_json = {
+                {"visible", progress.visible}, {"stage", progress.stage}, {"detail", progress.detail},
+                {"current", progress.current}, {"total", progress.total},
+                {"keys_found", progress.keys_found}, {"keys_total", progress.keys_total},
+                {"firmware_complete", progress.firmware_complete}, {"firmware_total", progress.firmware_total},
+                {"method", progress.method}, {"sector", progress.sector}, {"block", progress.block},
+                {"remaining_s", progress.remaining_s}, {"elapsed_s", progress.elapsed_s},
+                {"candidate_key", progress.candidate_key},
+                {"keys", std::vector<int>(progress.keys.begin(), progress.keys.end())},
+                {"log_lines", scan_log_lines_.size()}, {"visible_lines", read_log_visible_lines()},
+                {"scroll_offset", log_scroll_offset_}
+            };
+            out << "\nMFC_PROGRESS " << progress_json.dump();
             for (const auto &line : scan_log_lines_) out << "\n" << line;
             emit_ok(out.str());
             return;
@@ -3269,6 +3294,16 @@ private:
         }
     }
 
+    void reset_dump_log()
+    {
+        // A new dump replaces the old scan/dump output. Otherwise a reread
+        // appends a second block set with headers in the middle of the data.
+        scan_log_lines_.clear();
+        log_scroll_offset_ = 0;
+        last_scan_running_ = true;
+        mfc_progress_mode_prev_ = false;
+    }
+
     void update_scan_log()
     {
         uhf_table_rows_ = service_.uhf_table_rows();
@@ -3286,8 +3321,18 @@ private:
             uhf_table_scroll_offset_ = std::max(0, std::min(max_scroll, uhf_table_scroll_offset_));
         }
 
+        // Entering AutoPwn shrinks the log from eight rows to five. Align once
+        // before testing follow-tail, so old scan history cannot look user-scrolled.
+        const auto progress_scan = service_.scan_state();
+        const bool mfc_progress_mode = progress_scan.mfc_progress.visible &&
+            (progress_scan.running || progress_scan.status != "Dump ready");
+        if (mfc_progress_mode && !mfc_progress_mode_prev_)
+            log_scroll_offset_ = read_scroll_max_offset();
+        mfc_progress_mode_prev_ = mfc_progress_mode;
+
         // Drain incoming block data while the reader is still working.
         {
+            const bool follow_tail = log_scroll_offset_ >= read_scroll_max_offset();
             auto lines = service_.drain_pending_log();
             const auto conn = service_.connection_state();
             const bool suppress_detect_trace = conn.connected && is_identified_device_kind(conn.device_kind);
@@ -3308,20 +3353,40 @@ private:
                         l.find("-> OK")     != std::string::npos) continue;
                 }
                 scan_log_lines_.push_back(std::move(l));
-                log_scroll_offset_ = std::max(0, static_cast<int>(scan_log_lines_.size()) - read_log_visible_lines());
             }
+            if (follow_tail) log_scroll_offset_ = read_scroll_max_offset();
         }
 
         const auto scan = service_.scan_state();
         const bool now_running = scan.running;
         if (!now_running && last_scan_running_) {
+            const bool follow_tail = log_scroll_offset_ >= read_scroll_max_offset();
+            if (scan.mfc_progress.visible)
+                ui_message_ = scan.status == "Dump ready" ? "Dump ready; Ctrl+S to save" : "Dump failed; see log";
             if (scan.has_result && !read_uses_uhf_table()) {
                 rfid_scan_audio::play_beeps(1);
             } else if (!scan.has_result) {
                 scan_log_lines_.push_back(std::string("ERR ") + (scan.error.empty() ? "no tag" : to_compact(scan.error, 52)));
             }
-            log_scroll_offset_ = std::max(0, static_cast<int>(scan_log_lines_.size()) - read_log_visible_lines());
+            if (scan.mfc_progress.visible && scan.status == "Dump ready" &&
+                scan.last_record.mifare_dump && !scan.last_record.tag.raw_data.empty()) {
+                // Blocks normally arrive one by one during the first read.
+                // Reuse that sequence after verification rather than adding it twice.
+                const auto &rows = scan.last_record.tag.raw_data;
+                const auto streamed = std::find_end(scan_log_lines_.begin(), scan_log_lines_.end(),
+                                                     rows.begin(), rows.end());
+                if (streamed != scan_log_lines_.end()) {
+                    log_scroll_offset_ = static_cast<int>(streamed - scan_log_lines_.begin());
+                } else {
+                    const int first_dump_row = static_cast<int>(scan_log_lines_.size());
+                    scan_log_lines_.insert(scan_log_lines_.end(), rows.begin(), rows.end());
+                    log_scroll_offset_ = first_dump_row;
+                }
+            } else if (follow_tail) {
+                log_scroll_offset_ = read_scroll_max_offset();
+            }
         }
+        log_scroll_offset_ = std::max(0, std::min(log_scroll_offset_, read_scroll_max_offset()));
         last_scan_running_ = now_running;
         // Keep a larger history so long dumps can still be reviewed with scrolling.
         if (scan_log_lines_.size() > 600) {
@@ -3759,15 +3824,96 @@ private:
             create_text(summary, 132, 3, to_compact(disp_label, 23).c_str(), 0x00D2FF, 11);
         }
 
-        // ── Card info header (shown when a result exists) ─────────────────
-        int log_y = 20;
+        // Two compact rows with text on the left and aligned progress on the right.
+        // The key grid's top/bottom halves represent A/B credentials.
+        const bool show_mfc_progress = scan.mfc_progress.visible && !use_uhf_table &&
+            (scan.running || scan.status != "Dump ready");
+        if (show_mfc_progress) {
+            const auto &progress = scan.mfc_progress;
+            const uint32_t color = progress.stage == "done" ? 0x00FF88 :
+                (progress.stage == "partial" ? 0xFFB050 : 0x00D2FF);
+            lv_obj_t *card = create_panel(parent, 0, 20, 320, 28, 0x172027);
+
+            const int sector_count = std::min(40, std::max(0, progress.keys_total / 2));
+            const bool blink = (lv_tick_get() / 250) % 2 == 0;
+            constexpr int progress_x = 160, progress_w = 156;
+
+            // Both text columns stop before the fixed right-hand progress region.
+            const std::string method_label = to_compact(progress.method.empty() ? progress.stage : progress.method, 18);
+            create_text_mono(card, 4, 3, method_label.c_str(), color, 8);
+
+            // Key-slot grid: row A above, row B below; green = known,
+            // orange (blink) = in progress, grey = unknown.
+            if (sector_count > 0) {
+                constexpr int gap = 1, gy = 3, cell_h = 3;
+                for (int i = 0; i < sector_count; ++i) {
+                    for (int row = 0; row < 2; ++row) {
+                        const int status = progress.keys[i * 2 + row];
+                        const uint32_t cell_color = status == 1 ? 0x00E676 :
+                            status == 2 ? (blink ? 0xFFB050 : 0x5A3D00) : 0x38434B;
+                        const int x = progress_x + i * progress_w / sector_count;
+                        const int end = progress_x + (i + 1) * progress_w / sector_count - gap;
+                        create_panel(card, x, gy + row * (cell_h + 1),
+                                     std::max(1, end - x), cell_h, cell_color);
+                    }
+                }
+            }
+
+            // Second row uses exactly the same right-hand bounds as the key grid.
+            std::string info = progress.detail.empty()
+                ? (progress.sector >= 0 ? "S" + std::to_string(progress.sector) : "")
+                : progress.detail;
+            const bool dictionary = progress.stage == "dictionary";
+            const size_t info_chars = dictionary ? 26 : 18;
+            if (dictionary) {
+                // Twelve hex digits occupy 96 px, flush with the right margin.
+                create_text_mono(card, 316 - 12 * 8, 15,
+                    progress.candidate_key.empty() ? "------------" : progress.candidate_key.c_str(),
+                    0x9ED3FF, 8);
+            } else {
+                create_panel(card, progress_x, 25, progress_w, 2, 0x38434B);
+                if (progress.total > 0) {
+                    const std::string count = std::to_string(progress.current) + "/" + std::to_string(progress.total);
+                    create_text_mono(card, progress_x, 15, count.c_str(), 0x9ED3FF, 8);
+                    if (progress.current > 0) {
+                        const int width = static_cast<int>(1LL * progress_w * progress.current / progress.total);
+                        create_panel(card, progress_x, 25, std::max(1, std::min(progress_w, width)), 2, color);
+                    }
+                } else if (scan.running) {
+                    char activity[24];
+                    std::snprintf(activity, sizeof(activity), "%dm%02ds ETA --",
+                                  progress.elapsed_s / 60, progress.elapsed_s % 60);
+                    create_text_mono(card, progress_x, 15, activity, 0x9ED3FF, 8);
+                    const int offset = (lv_tick_get() / 40) % (progress_w - 24);
+                    create_panel(card, progress_x + offset, 25, 24, 2, color);
+                }
+            }
+
+            if (progress.remaining_s > 0) {
+                const int s = progress.remaining_s;
+                char eta[16];
+                if (s >= 3600) std::snprintf(eta, sizeof(eta), "%dh%02dm", s / 3600, (s % 3600) / 60);
+                else if (s >= 60) std::snprintf(eta, sizeof(eta), "%dm%02ds", s / 60, s % 60);
+                else std::snprintf(eta, sizeof(eta), "%ds", s);
+                const size_t suffix_chars = 2 + strlen(eta);
+                info = to_compact(info, info_chars - suffix_chars);
+                const int estimate_x = 4 + static_cast<int>(info.size() + 1) * 8;
+                // UNSCII places '~' near the ascender. Lower only this glyph
+                // so the approximation mark sits beside the time's midline.
+                create_text_mono(card, estimate_x, 18, "~", 0xD0D0D0, 8);
+                create_text_mono(card, estimate_x + 8, 15, eta, 0xD0D0D0, 8);
+            }
+            create_text_mono(card, 4, 15, to_compact(info, info_chars).c_str(), 0xD0D0D0, 8);
+        }
+        const int log_y = show_mfc_progress ? 50 : 20;
         // UHF reserves the bottom 14 px for the live inventory-rate footer.
-        int log_h = use_uhf_table ? 86 : 100;
+        const int log_h = use_uhf_table ? 86 : (show_mfc_progress ? 70 : 100);
         // ── Log area: always full-width ────────────────────────────────────
         constexpr int LOG_LINE_H = 12;
-        const int visible_lines  = log_h / LOG_LINE_H;
+        const int visible_lines = use_uhf_table ? log_h / LOG_LINE_H : read_log_visible_lines();
         const int total_lines    = static_cast<int>(scan_log_lines_.size());
 
+        log_scroll_offset_ = std::max(0, std::min(log_scroll_offset_, std::max(0, total_lines - visible_lines)));
         lv_obj_t *detail = create_panel(parent, 0, log_y, 320, log_h, 0x0A0A0A);
 
         if (use_uhf_table) {
@@ -4865,8 +5011,8 @@ private:
                     ui_message_ = dump_error;
                     break;
                 }
-                scan_log_lines_.push_back("> Dump card...");
                 if (service_.start_dump_last_scan()) {
+                    reset_dump_log();
                     ui_message_ = "Dumping...";
                 } else {
                     const auto state = service_.scan_state();

@@ -5,9 +5,11 @@
 #include "nfc_spi_device.hpp"
 #include "nfc_mfc_emulator.hpp"
 #include "nfc_protocol.hpp"
+#include "nfc_mfc_autopwn.hpp"
 #include "nfc_storage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -44,12 +46,34 @@ struct ConnectionState {
     DeviceKind device_kind = DeviceKind::Unknown;
 };
 
+struct MfcDumpProgress {
+    bool visible = false;
+    std::string stage;
+    std::string detail;
+    int current = 0;
+    int total = 0;
+    int keys_found = 0;
+    int keys_total = 0;
+    int firmware_complete = 0;
+    int firmware_total = 0;
+    std::string method;
+    std::string candidate_key;
+    int sector = -1;
+    int block = -1;
+    int remaining_s = 0;
+    int elapsed_s = 0;
+    // Per key-slot state, index = sector*2 + (0=Key A, 1=Key B):
+    // 0 = unknown (grey), 1 = known (green), 2 = in progress (orange blink).
+    std::array<uint8_t, 80> keys{};
+};
+
 struct ScanState {
     bool running = false;
     bool has_result = false;
     SavedRecord last_record;
     std::string status = "Idle";
     std::string error;
+    MfcDumpProgress mfc_progress;
 };
 
 struct Pn532NdefState {
@@ -168,6 +192,7 @@ public:
         stop_uhf_continuous_scan();
         cancel_hw_upload_.store(true);
         cancel_hw_mfkey_.store(true);
+        cancel_mfc_autopwn_.store(true);
         if (staticnested_thread_.joinable()) staticnested_thread_.join();
         if (nfc_unit_emu_start_thread_.joinable()) nfc_unit_emu_start_thread_.join();
         stop_nfcunit_emulation_worker(false);
@@ -366,6 +391,7 @@ public:
             if (transport_) transport_->close();
             transport_.reset();
             connection_ = ConnectionState{};
+            scan_.mfc_progress = MfcDumpProgress{};
         }
 
         const bool recovered = NfcTransportFactory::recover_ext_usb(status);
@@ -719,6 +745,7 @@ public:
             if (endpoints_[i].path == path) {
                 if (transport_) { transport_->close(); transport_.reset(); }
                 connection_ = ConnectionState{};
+                scan_.mfc_progress = MfcDumpProgress{};
                 intended_kind_ = endpoints_[i].kind;
                 selected_endpoint_ = i;
                 storage_.save_last_endpoint(intended_kind_, endpoints_[i].path);
@@ -746,6 +773,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (transport_) { transport_->close(); transport_.reset(); }
         connection_ = ConnectionState{};
+        scan_.mfc_progress = MfcDumpProgress{};
         intended_kind_ = TransportKind::SpiBus;
         storage_.save_last_endpoint(intended_kind_, ep.path);
         for (int i = 0; i < static_cast<int>(endpoints_.size()); ++i) {
@@ -767,6 +795,7 @@ public:
         // Disconnect current transport first
         if (transport_) { transport_->close(); transport_.reset(); }
         connection_ = ConnectionState{};
+        scan_.mfc_progress = MfcDumpProgress{};
         intended_kind_ = TransportKind::I2cBus;
         storage_.save_last_endpoint(intended_kind_, ep.path);
         // Reuse existing slot if the path is already known
@@ -895,6 +924,7 @@ public:
         // Disconnect old transport regardless of whether we found an endpoint
         if (transport_) { transport_->close(); transport_.reset(); }
         connection_ = ConnectionState{};
+        scan_.mfc_progress = MfcDumpProgress{};
         intended_kind_ = target_kind;
         if (target_index >= 0 && target_index < static_cast<int>(endpoints_.size())) {
             storage_.save_last_endpoint(target_kind, endpoints_[target_index].path);
@@ -976,6 +1006,7 @@ public:
             if (transport_) transport_->close();
             transport_.reset();
             connection_ = ConnectionState{};
+            scan_.mfc_progress = MfcDumpProgress{};
             selected_endpoint_ = target_index;
             selected = endpoints_[selected_endpoint_];
             selected_ok = true;
@@ -999,6 +1030,7 @@ public:
     bool connect_current(const std::function<void(const std::string &)> &probe_progress = {})
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        scan_.mfc_progress = MfcDumpProgress{};
         if (endpoints_.empty()) return false;
 
         TransportEndpoint open_endpoint = endpoints_[selected_endpoint_];
@@ -1348,6 +1380,8 @@ public:
 
     void disconnect()
     {
+        cancel_mfc_autopwn_.store(true);
+        if (mfc_autopwn_active_.load() && scan_thread_.joinable()) scan_thread_.join();
         stop_nfcunit_emulation_worker(false);
         stop_spi_emulation_worker(true);
         stop_nfcunit_mfkey_sniffer(false);
@@ -1359,6 +1393,7 @@ public:
         i2c_device_.reset();
         spi_device_.reset();
         connection_ = ConnectionState{};
+        scan_.mfc_progress = MfcDumpProgress{};
     }
 
     ConnectionState connection_state() const
@@ -1448,6 +1483,7 @@ public:
                 return false;
             }
             scan_.running = true;
+            scan_.mfc_progress = MfcDumpProgress{};
             scan_.has_result = false;
             scan_.status = "UHF scan";
             scan_.error.clear();
@@ -1484,6 +1520,7 @@ public:
                 return false;
             }
             scan_.running = true;
+            scan_.mfc_progress = MfcDumpProgress{};
             scan_.has_result = false;
             scan_.status = "UHF continuous";
             scan_.error.clear();
@@ -1982,6 +2019,7 @@ public:
                 if (error) *error = "Operation already running";
                 return false;
             }
+            scan_.mfc_progress = MfcDumpProgress{};
             scan_.has_result = false;
             scan_.last_record = SavedRecord{};
             scan_.status = connection_.connected ? "Ready" : "Idle";
@@ -2669,6 +2707,7 @@ public:
         cancel_emu_dump_.store(false);
 
         std::lock_guard<std::mutex> lock(mutex_);
+        scan_.mfc_progress = MfcDumpProgress{};
         const bool i2c_connected = (i2c_device_ && i2c_device_->is_open() &&
                                     (connection_.endpoint.kind == TransportKind::I2cBus ||
                                      connection_.device_kind == DeviceKind::NFCUnit ||
@@ -2964,6 +3003,10 @@ public:
 
     bool start_dump_last_scan()
     {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scan_.running) return false;
+        }
         stop_pn532_ndef_emulation();
         if (scan_thread_.joinable()) scan_thread_.join();
         // Cancel any running EMU probe/dump threads to avoid racing set_work_mode calls
@@ -2978,6 +3021,7 @@ public:
         if (!can_dump_last_scan(&precheck_error)) {
             std::lock_guard<std::mutex> lock(mutex_);
             scan_.running = false;
+            scan_.mfc_progress = MfcDumpProgress{};
             scan_.status = "Dump unavailable";
             scan_.error = precheck_error;
             return false;
@@ -2986,6 +3030,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             scan_.running = true;
+            scan_.mfc_progress = MfcDumpProgress{};
             scan_.status = "Dumping";
             scan_.error.clear();
             last_dump_success_ = false;
@@ -2995,7 +3040,40 @@ public:
             pending_log_lines_.clear();
         }
 
-        scan_thread_ = std::thread([this]() { perform_dump_from_last_scan(); });
+        cancel_mfc_autopwn_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            mfc_autopwn_active_.store(connection_.device_kind == DeviceKind::PN532Killer &&
+                scan_.last_record.tag.protocol == ProtocolKind::MifareClassic &&
+                scan_.last_record.tag.magic_type != "Gen1A");
+            if (mfc_autopwn_active_.load()) {
+                scan_.mfc_progress.visible = true;
+                scan_.mfc_progress.stage = "prepare";
+                scan_.mfc_progress.detail = "Keep card in place";
+            }
+        }
+        scan_thread_ = std::thread([this]() {
+            try {
+                perform_dump_from_last_scan();
+            } catch (const std::exception &e) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                scan_.running = false;
+                scan_.status = "Dump failed";
+                scan_.error = e.what();
+                if (scan_.mfc_progress.visible) {
+                    scan_.mfc_progress.stage = "partial";
+                    scan_.mfc_progress.detail = "AutoPwn failed";
+                    push_log("ERR AutoPwn failed");
+                }
+                last_dump_success_ = false;
+                mfc_autopwn_active_.store(false);
+                if (transport_ && !transport_->is_open()) {
+                    connection_.connected = false;
+                    connection_.pn532_ready = false;
+                    connection_.status = "Disconnected";
+                }
+            }
+        });
         return true;
     }
 
@@ -7272,8 +7350,108 @@ private:
         scan_.error = success ? record.meta.notes : "No tag found";
     }
 
+    // Only the helper's compact protocol is allowed onto the small Read view.
+    static std::string mfc_short_text(const std::string &text)
+    {
+        std::string out;
+        for (unsigned char c : text) {
+            if (out.size() == 38) break;
+            out += (c >= 32 && c <= 126) ? static_cast<char>(c) : ' ';
+        }
+        return out;
+    }
+
+    void consume_mfc_stdout(const std::string &line)
+    {
+        if (line.rfind("@LOG ", 0) == 0) {
+            const auto text = mfc_short_text(line.substr(5));
+            if (!text.empty()) push_log(text);
+            return;
+        }
+        if (line.rfind("@MFC ", 0) != 0 || line.size() > 2048) return;
+        try {
+            const auto json = nlohmann::json::parse(line.substr(5));
+            if (!json.is_object()) return;
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto next = scan_.mfc_progress;
+            if (json.contains("stage")) {
+                if (!json["stage"].is_string()) return;
+                const auto stage = json["stage"].get<std::string>();
+                static const std::set<std::string> stages = {"prepare", "scan", "dictionary", "darkside",
+                    "staticnested", "nested", "hardnested", "dump", "verify", "done"};
+                if (!stages.count(stage)) return;
+                if (next.stage != stage) { next.current = 0; next.total = 0; next.candidate_key.clear(); }
+                next.stage = stage;
+            }
+            if (json.contains("detail")) {
+                if (!json["detail"].is_string()) return;
+                next.detail = mfc_short_text(json["detail"].get<std::string>());
+            }
+            if (json.contains("method")) {
+                if (!json["method"].is_string()) return;
+                next.method = mfc_short_text(json["method"].get<std::string>());
+            }
+            if (json.contains("candidate_key")) {
+                if (!json["candidate_key"].is_string()) return;
+                const auto value = json["candidate_key"].get<std::string>();
+                if (!value.empty() && (value.size() != 12 ||
+                    value.find_first_not_of("0123456789ABCDEF") != std::string::npos)) return;
+                next.candidate_key = value;
+            }
+            auto count = [&](const char *name, int &value, int max) {
+                if (!json.contains(name)) return true;
+                const auto &v = json[name];
+                if (!v.is_number_integer()) return false;
+                // Compare before conversion, including unsigned JSON integers.
+                if (v.is_number_unsigned()) value = v.get<uint64_t>() > static_cast<uint64_t>(max)
+                    ? max : static_cast<int>(v.get<uint64_t>());
+                else { const auto n = v.get<int64_t>(); value = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(max, n))); }
+                return true;
+            };
+            // sector/block keep -1 as "none"; ordinary counters clamp to zero.
+            auto signed_count = [&](const char *name, int &value, int max) {
+                if (!json.contains(name)) return true;
+                const auto &v = json[name];
+                if (!v.is_number_integer()) return false;
+                if (v.is_number_unsigned()) value = v.get<uint64_t>() > static_cast<uint64_t>(max)
+                    ? max : static_cast<int>(v.get<uint64_t>());
+                else { const auto n = v.get<int64_t>(); value = static_cast<int>(std::max<int64_t>(-1, std::min<int64_t>(max, n))); }
+                return true;
+            };
+            if (!count("current", next.current, 1000000) || !count("total", next.total, 1000000) ||
+                !count("keys_found", next.keys_found, 80) || !count("keys_total", next.keys_total, 80) ||
+                !signed_count("sector", next.sector, 40) || !signed_count("block", next.block, 256) ||
+                !count("remaining_s", next.remaining_s, 1000000) ||
+                !count("elapsed_s", next.elapsed_s, 1000000)) return;
+            if (json.contains("keys")) {
+                if (!json["keys"].is_array()) return;
+                next.keys = {};
+                const size_t n = std::min<size_t>(json["keys"].size(), next.keys.size());
+                for (size_t i = 0; i < n; ++i) {
+                    const auto &v = json["keys"][i];
+                    if (!v.is_number_integer()) return;
+                    const int status = v.is_number_unsigned() ? (v.get<uint64_t>() > 2 ? -1 : static_cast<int>(v.get<uint64_t>()))
+                                                              : static_cast<int>(v.get<int64_t>());
+                    if (status < 0 || status > 2) return;
+                    next.keys[i] = static_cast<uint8_t>(status);
+                }
+            }
+            if (next.total > 0) next.current = std::min(next.current, next.total);
+            if (next.keys_total > 0) next.keys_found = std::min(next.keys_found, next.keys_total);
+            next.visible = true;
+            scan_.mfc_progress = std::move(next);
+            if (!scan_.mfc_progress.stage.empty()) scan_.status = scan_.mfc_progress.stage;
+        } catch (const std::exception &) {
+            // Malformed helper output must neither interrupt recovery nor leak into UI logs.
+        }
+    }
+
+    std::atomic<bool> cancel_mfc_autopwn_{false};
+    std::atomic<bool> mfc_autopwn_active_{false};
+
     void perform_dump_from_last_scan()
     {
+        std::lock_guard<std::mutex> operation(transport_op_mutex_);
         NfcHexLog::get().log_event("dump", "start dump from last scan");
 
         TransportEndpoint endpoint;
@@ -7443,14 +7621,20 @@ private:
                 std::vector<std::string> dump_lines;
                 std::string i2c_magic_type;
                 std::string dump_err;
-                if (!success && i2c_dev->dumpCard(dump_protocol,
+                const bool i2c_dump_ok = !success && i2c_dev->dumpCard(dump_protocol,
                                                   record.tag.uid,
                                                   record.tag.tag_type,
                                                   is_mfc ? &mfc_default_keys : nullptr,
                                                   &i2c_magic_type,
                                                   dump_lines,
                                                   &emit_read_data,
-                                                  &dump_err)) {
+                                                  &dump_err);
+                const bool all_mfc_blocks = !dump_lines.empty() &&
+                    std::all_of(dump_lines.begin(), dump_lines.end(),
+                        [](const std::string &line) { return !line.empty(); });
+                if (i2c_dump_ok && is_mfc && !all_mfc_blocks && dump_err.empty())
+                    dump_err = "MFC dump incomplete (unreadable blocks)";
+                if (i2c_dump_ok && (!is_mfc || all_mfc_blocks)) {
                     record.tag.protocol = dump_protocol;
                     record.tag.raw_data = dump_lines;
                     if (!i2c_magic_type.empty()) {
@@ -7463,6 +7647,7 @@ private:
                         const int block_count = static_cast<int>(dump_lines.size());
                         record.mifare_dump->block_count = block_count;
                         record.mifare_dump->sector_count = (block_count >= 256) ? 40 :
+                                                           (block_count >= 128) ? 32 :
                                                            (block_count >= 64)  ? 16 :
                                                            (block_count >= 20)  ? 5 : 0;
                         record.mifare_dump->blocks_hex = dump_lines;
@@ -7475,6 +7660,25 @@ private:
                     success = !record.tag.raw_data.empty();
                 } else if (!success) {
                     error = dump_err.empty() ? "I2C dump failed" : dump_err;
+                    // Keep block positions and diagnostics for incomplete MFC
+                    // reads, while leaving last_dump_success_ false.
+                    if (is_mfc && !dump_lines.empty()) {
+                        record.mifare_dump = MifareClassicDump{};
+                        auto &dump = *record.mifare_dump;
+                        dump.block_count = static_cast<int>(dump_lines.size());
+                        dump.sector_count = dump_lines.size() == 256 ? 40 : (dump_lines.size() == 128 ? 32 :
+                            (dump_lines.size() == 64 ? 16 : (dump_lines.size() == 20 ? 5 : 0)));
+                        dump.blocks_hex = dump_lines;
+                        dump.attack.method = AttackMethod::DefaultKeys;
+                        dump.attack.status = AttackStatus::Failed;
+                        dump.attack.reason = error;
+                        for (size_t i = 0; i < dump_lines.size(); ++i) {
+                            char prefix[12];
+                            std::snprintf(prefix, sizeof(prefix), "%02d:", static_cast<int>(i));
+                            record.tag.raw_data.push_back(dump_lines[i].empty()
+                                ? std::string(prefix) + "<UNREADABLE>" : dump_lines[i]);
+                        }
+                    }
                     push_log(std::string("ERR ") + error);
                 }
             }
@@ -7482,6 +7686,57 @@ private:
             if (!spi_dev || !spi_dev->is_open()) {
                 error = "SPI device not open";
                 push_log(std::string("ERR ") + error);
+            } else if (is_desfire_family(record.tag)) {
+                emit_desfire_info_only(record);
+                // Info is not a memory dump and must not enable dump Save.
+                error = "DESFire application dump is not supported";
+            } else if (is_mfc_family(record.tag) && record.tag.magic_type != "Gen1A") {
+                push_log("> Dumping SPI MFC (authenticated keys)...");
+                std::vector<std::string> dictionary;
+                auto append_key = [&](const std::string &raw) {
+                    const auto key = normalize_mifare_key_hex(raw);
+                    if (key.size() == 12 && std::find(dictionary.begin(), dictionary.end(), key) == dictionary.end())
+                        dictionary.push_back(key);
+                };
+                for (const auto &entry : storage_.load_mifare_keys())
+                    if (entry.enabled) append_key(entry.key_hex);
+                for (const auto &filename : storage_.list_key_files())
+                    for (const auto &key : storage_.load_key_file(filename)) append_key(key);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const auto found = mifare_read_key_maps_.find(base_record.tag.uid);
+                    if (found != mifare_read_key_maps_.end())
+                        for (const auto &entry : found->second) append_key(bytes_to_hex(entry.key));
+                }
+                std::vector<std::string> lines;
+                std::string magic;
+                // The live dump stream contains only data rows. Authentication
+                // and retry diagnostics stay in Ctrl+L; one summary follows data.
+                const auto &progress = emit_read_data;
+                success = spi_dev->read_mfc_dump(record.tag.uid, record.tag.tag_type,
+                    &dictionary, &magic, lines, progress, &error);
+                record.tag.protocol = ProtocolKind::MifareClassic;
+                record.tag.magic_type = magic.empty() ? "Normal" : magic;
+                record.mifare_dump = MifareClassicDump{};
+                auto &dump = *record.mifare_dump;
+                dump.block_count = static_cast<int>(lines.size());
+                dump.sector_count = lines.size() == 256 ? 40 : (lines.size() == 128 ? 32 :
+                    (lines.size() == 64 ? 16 : (lines.size() == 20 ? 5 : 0)));
+                dump.blocks_hex = lines;
+                dump.attack.method = AttackMethod::DefaultKeys;
+                dump.attack.status = success ? AttackStatus::Success : AttackStatus::Failed;
+                dump.attack.dump_obtained = success;
+                dump.attack.reason = error;
+                for (size_t i = 0; i < lines.size(); ++i) {
+                    char prefix[12];
+                    std::snprintf(prefix, sizeof(prefix), "%02d:", static_cast<int>(i));
+                    record.tag.raw_data.push_back(lines[i].empty()
+                        ? std::string(prefix) + "<UNREADABLE>" : lines[i]);
+                }
+                if (success) push_log("OK " + std::to_string(lines.size()) + "/" +
+                    std::to_string(lines.size()) + " blocks; Ctrl+S to save");
+                else push_log(error.rfind("ERR ", 0) == 0 ? error :
+                    std::string("ERR ") + (error.empty() ? "MFC dump incomplete" : error));
             } else {
                 // Determine card type from scan result to pick dump method
                 const auto p = base_record.tag.protocol;
@@ -7510,9 +7765,11 @@ private:
                 } else if (p == ProtocolKind::Iso15693) {
                     push_log("> Dumping SPI ST25R (ISO15693)...");
                     dumped = spi_dev->scan_and_dump_iso15693(&card_info, &blocks, &dump_err, nullptr, emit_block);
-                } else {
+                } else if (is_mfc && base_record.tag.magic_type == "Gen1A") {
                     push_log("> Dumping SPI ST25R (Gen1A)...");
                     dumped = spi_dev->scan_and_dump_gen1a(&card_info, &blocks, &dump_err, emit_block);
+                } else {
+                    dump_err = "SPI dump supports MFC, Type 2 and ISO15693; this card needs another application protocol";
                 }
 
                 if (dumped) {
@@ -7570,6 +7827,123 @@ private:
         } else if (endpoint.kind == TransportKind::Mock) {
             record = build_mock_record(endpoint);
             success = true;
+        } else if (device_kind == DeviceKind::PN532Killer &&
+                   base_record.tag.protocol == ProtocolKind::MifareClassic &&
+                   base_record.tag.magic_type != "Gen1A") {
+            push_log("> MFC AutoPwn: keep card in place");
+            std::vector<std::string> dictionary;
+            auto append_key = [&](const std::string &raw) {
+                const auto key = normalize_mifare_key_hex(raw);
+                if (key.size() == 12 && std::find(dictionary.begin(), dictionary.end(), key) == dictionary.end())
+                    dictionary.push_back(key);
+            };
+            for (const auto &entry : storage_.load_mifare_keys())
+                if (entry.enabled) append_key(entry.key_hex);
+            for (const auto &filename : storage_.list_key_files())
+                for (const auto &key : storage_.load_key_file(filename)) append_key(key);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto &key : mifare_read_key_maps_[base_record.tag.uid])
+                    append_key(bytes_to_hex(key.key));
+                if (transport_raw) transport_raw->close();
+            }
+            MfcAutopwnResult result;
+            bool compact_result_logged = false;
+            try {
+                result = run_mfc_autopwn(std::string(hal_path_data_dir()) + "/autopwn", endpoint,
+                    base_record.tag.uid, dictionary, [this, &compact_result_logged](const std::string &line) {
+                        if (line.rfind("@LOG Partial:", 0) == 0 || line.rfind("@LOG Complete:", 0) == 0)
+                            compact_result_logged = true;
+                        consume_mfc_stdout(line);
+                    }, std::chrono::minutes(90), &cancel_mfc_autopwn_);
+            } catch (const std::exception &e) {
+                result.error = e.what();
+            }
+            std::string reopen_error;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!transport_raw || !transport_raw->open(endpoint, &reopen_error)) {
+                    connection_.connected = false;
+                    connection_.pn532_ready = false;
+                    connection_.status = "Disconnected";
+                    connection_.detail = "Reader reopen failed: " + reopen_error;
+                }
+                auto &cached = mifare_read_key_maps_[base_record.tag.uid];
+                for (const auto &key : result.keys) {
+                    const auto found = std::find_if(cached.begin(), cached.end(), [&](const MifareSectorKey &entry) {
+                        return entry.sector == key.sector && entry.key_b == key.key_b;
+                    });
+                    if (found == cached.end()) cached.push_back(key);
+                    else *found = key;
+                }
+            }
+            if (transport_raw && transport_raw->is_open()) {
+                Pn532KillerClient reader(transport_raw);
+                reader.set_work_mode(1, 1, 0, nullptr);
+                reader.sam_configuration(nullptr);
+            }
+            record.mifare_dump = MifareClassicDump{};
+            record.mifare_dump->sector_count = result.blocks.size() == 256 ? 40 :
+                (result.blocks.size() == 128 ? 32 : (result.blocks.size() == 64 ? 16 :
+                (result.blocks.size() == 20 ? 5 : 0)));
+            record.mifare_dump->block_count = static_cast<int>(result.blocks.size());
+            record.mifare_dump->blocks_hex = result.blocks;
+            record.mifare_dump->attack.method = AttackMethod::AutoPwn;
+            record.mifare_dump->attack.status = result.complete ? AttackStatus::Success : AttackStatus::Failed;
+            record.mifare_dump->attack.dump_obtained = result.complete;
+            record.mifare_dump->attack.reason = result.error;
+            for (size_t i = 0; i < result.blocks.size(); ++i) {
+                char prefix[12];
+                std::snprintf(prefix, sizeof(prefix), "%02d:", static_cast<int>(i));
+                record.tag.raw_data.push_back(std::string(prefix) +
+                    (result.blocks[i].empty() ? "<UNREADABLE>" : result.blocks[i]));
+            }
+            success = result.complete;
+            error = result.error;
+            const int blocks_read = static_cast<int>(std::count_if(result.blocks.begin(), result.blocks.end(),
+                [](const std::string &block) { return !block.empty(); }));
+            const int blocks_total = static_cast<int>(result.blocks.size());
+            const int keys_total = record.mifare_dump->sector_count * 2;
+            int firmware_complete = 0, firmware_total = 0;
+            if (result.detail.is_object() && result.detail.contains("firmware_collection") &&
+                result.detail["firmware_collection"].is_array()) {
+                for (const auto &capture : result.detail["firmware_collection"]) {
+                    if (!capture.is_object() || firmware_total >= 80) continue;
+                    ++firmware_total;
+                    if (capture.contains("complete") && capture["complete"].is_boolean() &&
+                        capture["complete"].get<bool>()) ++firmware_complete;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto &progress = scan_.mfc_progress;
+                progress.visible = true;
+                progress.stage = success ? "done" : "partial";
+                if (blocks_total > 0) {
+                    progress.current = blocks_read;
+                    progress.total = blocks_total;
+                    progress.keys_total = keys_total;
+                    progress.keys_found = std::min(80, static_cast<int>(result.keys.size()));
+                } else if (!result.keys.empty()) {
+                    progress.keys_found = std::min(80, static_cast<int>(result.keys.size()));
+                }
+                progress.keys_found = progress.keys_total > 0
+                    ? std::min(progress.keys_found, progress.keys_total) : progress.keys_found;
+                progress.firmware_complete = firmware_complete;
+                progress.firmware_total = firmware_total;
+                progress.detail = success ? "Verified dump ready" : firmware_total > 0
+                    ? "FW " + std::to_string(firmware_complete) + "/" + std::to_string(firmware_total) +
+                        (firmware_complete == firmware_total ? "; keys incomplete" : "; capture incomplete")
+                    : "Dump incomplete";
+            }
+            if (success && !compact_result_logged) push_log("OK Dump verified; Ctrl+S to save");
+            else if (!success && !compact_result_logged) {
+                push_log(mfc_short_text("ERR Partial: " + std::to_string(blocks_read) + "/" +
+                    std::to_string(blocks_total) + " blocks, " + std::to_string(result.keys.size()) +
+                    "/" + std::to_string(keys_total) + " keys"));
+                if (!error.empty()) push_log(mfc_short_text("ERR " + error));
+            }
+            if (!reopen_error.empty()) push_log("ERR Reader reopen failed");
         } else {
             if (!transport_raw) {
                 error = "Transport lost during dump";
@@ -7750,6 +8124,13 @@ private:
                                 if (error.empty()) error = "Mifare dump failed";
                                 record.mifare_dump->attack.status = AttackStatus::Failed;
                                 record.mifare_dump->attack.reason = error;
+                                record.mifare_dump->blocks_hex = mfc_blocks;
+                                for (size_t i = 0; i < mfc_blocks.size(); ++i) {
+                                    char prefix[12];
+                                    std::snprintf(prefix, sizeof(prefix), "%02d:", static_cast<int>(i));
+                                    record.tag.raw_data.push_back(std::string(prefix) +
+                                        (mfc_blocks[i].empty() ? "<UNREADABLE>" : mfc_blocks[i]));
+                                }
                                 push_log(std::string("ERR ") + error);
                             }
                         } else if (!handled) {
@@ -7773,12 +8154,13 @@ private:
                 scan_.error.clear();
                 last_dump_success_ = true;
             } else {
-                scan_.last_record = base_record;
+                scan_.last_record = (record.mifare_dump && !record.tag.raw_data.empty()) ? record : base_record;
                 scan_.status = "Dump failed";
                 scan_.error = error.empty() ? "dump failed" : error;
                 last_dump_success_ = false;
             }
         }
+        mfc_autopwn_active_.store(false);
     }
 
     static std::vector<uint8_t> build_ndef_message_from_uri(const std::string &uri)

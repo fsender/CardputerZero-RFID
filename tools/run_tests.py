@@ -12,8 +12,9 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTS = ('panel_mode_test', 'mfc_key_export_test', 'mfc_saved_write_test',
-         'mfc_emulator_protocol_test', 'test_mifare_standard', 'test_pn532_sniffer')
+TESTS = ('panel_mode_test', 'cap_power_test', 'st25r_mfc_dump_test', 'mfc_key_export_test', 'mfc_saved_write_test',
+         'mfc_emulator_protocol_test', 'test_mifare_standard', 'test_pn532_sniffer',
+         'mfc_autopwn_runner_test')
 
 
 def main():

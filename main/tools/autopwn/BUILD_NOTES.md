@@ -1,0 +1,21 @@
+# Local ARM64 build and runtime constraints
+
+The vendored runtime and solver sources are an exact local working-tree snapshot of pn532-python revision `08b4c625c1b8326e2f551d83af9ba9e8dd1c4976`. SOURCE_MANIFEST.json records the source working-tree status and every upstream file hash. python_deps/DEPENDENCY_MANIFEST.json records separately bundled dependency versions, licenses and hashes.
+
+Run `tools/build_autopwn.sh` from the RFID project to produce the complete `dist_autopwn` root. It uses `/opt/homebrew/bin/aarch64-linux-gnu-gcc` and SDK `static_lib_v0.0.3`; environment variables CROSS_CC, SDK_SYSROOT and OUT_DIR can override these defaults. The original upstream build_helpers.sh remains unchanged. The wrapper provides target platform detection and compiler flags, resolves SDK startup objects, enables POSIX declarations and statically links ARM64 SDK liblzma.a. BUILD_MANIFEST.json records the toolchain and archive hash. No dynamic liblzma deployment is required.
+
+## Firmware collection sequence
+
+The adapter follows the local MTools BLE native path. Restore normal CIU registers, verify the selected card and seed, then authenticate the **target trailer** using that seed key. On firmware Ver.32010607, the expected rejected target authentication prepares the PICC state for command 0x24. Do not reset or reselect between that preflight and collection. Request fields remain 02 00 00 / key6 / known block / known key type / big-endian probe count / target trailer / target key type.
+
+A clean short capture is topped up on the same session, without reset/select/auth. Each batch header must match UID/known block/key role. Records are provisional until the session's final full-UID check; identity mismatch rolls back that session. Failures and target completion stop/join old transport workers before reconnecting, avoiding live callback-map races and stale cross-target streams. At most five firmware calls are made per target; the callback bounds continuously received batches to 180 seconds. Host Hardnested collection is never used.
+
+## Hardnested RAM requirement
+
+The unmodified native hardnested solver is unsuitable for the target board with approximately 352 MiB RAM and 351 MiB swap. In `third_party/mifare/tools/mfc/hardnested/cmdhfmfhard.c`, `init_nonce_memory()` allocates and fills 256 * 2 bitarrays of `sizeof(uint32_t) * (1 << 19)` bytes each: **1 GiB for these arrays alone**, before tables, candidate states or other overhead. This initialization runs before `simulate_acquire_nonces()` and its insufficient-data checks; even a valid input containing only two nonces can trigger the large allocation.
+
+The bundled hardnested command accepts only one input filename; it exposes no memory or thread options. Its `num_CPUs()` implementation uses `sysconf(_SC_NPROCESSORS_ONLN)` directly, with no environment override. Limiting threads would not remove the 1 GiB baseline allocation. The helper remains bundled with the upstream engine. The menu adapter pins Hardnested to `hardnested_source=native`, disables host collection and host fallback, and performs bounded firmware collection with retries/top-ups. The collection-only adapter skips solving and reports completed/failed firmware targets separately from missing keys. It does not display a RAM failure for a solver that was never run. It bounds child address space with RLIMIT_AS. No host Hardnested collection is enabled by the menu integration. Do not run heavy native solver tests on this board.
+
+Device testing in an isolated /tmp directory confirmed libcrapto1 dlopen, synthetic mfkey64/mfkey32v2/staticnested recovery vectors, and hardnested rejection of malformed record lengths. Testing a valid but insufficient two-nonce hardnested input was followed by loss of SSH connectivity; the parent later observed a reboot. OOM/watchdog causation was not independently confirmed. All related local SSH jobs were cancelled and collected; no further device solver tests were run. No RFID service restart or card operation was requested by these tests.
+
+The core Python runtime imports with `python3 -S` and only the bundled dependency paths. Full hardnested recovery and post-reboot device import checks are not validated. No tests, captures or pycache are included in the published runtime.

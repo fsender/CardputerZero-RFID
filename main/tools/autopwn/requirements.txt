@@ -1,0 +1,7 @@
+# Exact local packages bundled in python_deps; no installation required.
+pyserial==3.5
+colorama==0.4.6
+ndef==0.2
+prompt-toolkit==3.0.39
+wcwidth==0.2.14
+six==1.17.0

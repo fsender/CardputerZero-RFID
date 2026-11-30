@@ -8,6 +8,7 @@
 #include "nfc_i2c_device.hpp"  // reuse I2cCardInfo
 #include "nfc_hex_logger.hpp"
 #include "hal/hal_panel_mode.hpp"
+#include "hal/hal_cap_power.hpp"
 
 #include <cerrno>
 #include <cctype>
@@ -137,6 +138,10 @@ public:
         rfid_board::PanelModeRecovery restore_panel;
 #if defined(__linux__)
         close();
+        if (spidev_path == "/dev/spidev0.0") {
+            if (error) *error = "SPI0 CS0 is reserved for the LCD; select NFC CAP /dev/spidev0.2";
+            return false;
+        }
         rst_line_unavailable_ = false;
         bss_line_unavailable_ = false;
         power_gate_enabled_ = false;
@@ -147,7 +152,7 @@ public:
         // /dev/spidev0.2 = ST25R3916 on CardputerZero HAT (verified by reference nfc_linux demo).
         // ST25R3916 SPI spec: CPOL=0/CPHA=1 = SPI_MODE_1, 5 MHz max, CS kernel-managed.
         // Read format: [CMD_BYTE | ADDR, 0x00] → rx[1] is the register value (no extra dummy).
-        const bool is_st25r_spidev = (spidev_path.find("spidev0.2") != std::string::npos);
+        const bool is_st25r_spidev = (spidev_path == "/dev/spidev0.2");
         lora_compat_profile_ = is_st25r_spidev ? false
             : (parse_env_int("NFC_SPI_LORA_COMPAT_PROFILE", 1) != 0);
         strict_probe_profile_ = is_st25r_spidev ? true
@@ -171,7 +176,13 @@ public:
         // Assign path before prepare_spi_hat_power_gate so that
         // configure_st25r_control_lines() can detect spidev0.2 via spidev_path_.
         spidev_path_ = spidev_path;
-        prepare_spi_hat_power_gate();
+        if (!prepare_spi_hat_power_gate()) {
+            if (error) *error = bss_line_unavailable_
+                ? "NFC software CS unavailable; refusing to select the CC1101 CS (use /dev/spidev0.2)"
+                : "CAP power setup failed (GPIO route, POWER_EN GPIO26 or EXT5V permissions)";
+            close();
+            return false;
+        }
         fd_ = ::open(spidev_path.c_str(), O_RDWR);
         if (fd_ < 0) {
             if (error) *error = std::string("open(") + spidev_path + "): " + std::strerror(errno);
@@ -241,12 +252,10 @@ public:
                     bool no_cs_enabled = false;
                     if (bss_manual_select_) {
                         mode_with_flags = static_cast<uint8_t>(mode_with_flags | SPI_NO_CS);
-                        if (::ioctl(fd_, SPI_IOC_WR_MODE, &mode_with_flags) < 0) {
-                            mode_with_flags = mode;
-                            if (::ioctl(fd_, SPI_IOC_WR_MODE, &mode_with_flags) < 0) continue;
-                        } else {
-                            no_cs_enabled = true;
-                        }
+                        // Never select the kernel's CC1101 CS and manual NFC CS
+                        // together: both slaves can otherwise drive shared MISO.
+                        if (::ioctl(fd_, SPI_IOC_WR_MODE, &mode_with_flags) < 0) continue;
+                        no_cs_enabled = true;
                     } else {
                         if (::ioctl(fd_, SPI_IOC_WR_MODE, &mode_with_flags) < 0) continue;
                     }
@@ -898,32 +907,38 @@ private:
         return set_5vout_level(enable_value);
     }
 
-    void configure_st25r_control_lines(bool pulse_reset)
+    bool configure_st25r_control_lines(bool pulse_reset)
     {
-        if (parse_env_int("NFC_SPI_CTRL_ENABLE", 1) == 0) return;
+        // Explicit override: the caller has arranged external GPIO control.
+        if (parse_env_int("NFC_SPI_CTRL_ENABLE", 1) == 0) return true;
 
         const char *chip_env = std::getenv("NFC_SPI_CTRL_CHIP");
         char chip_path[64] = "/dev/gpiochip0";
         if (chip_env && *chip_env) std::snprintf(chip_path, sizeof(chip_path), "%s", chip_env);
 
-        // CardputerZero top pins: G26->RST, G22->BSS (env overrides supported).
+        // CardputerZero CAP: G26 is POWER_EN, G22 is NFC CS, G23 is IRQ.
+        // A reset pulse on G26 cuts the CAP rail and can freeze the shared LCD
+        // SPI bus. Keep it high, including when called for listener recovery.
+        // Explicit reset wiring on a different GPIO retains the legacy pulse.
         const int rst_offset = parse_env_int("NFC_SPI_RST_OFFSET", 26);
         const int bss_offset = parse_env_int("NFC_SPI_BSS_OFFSET", 22);
         const int irq_offset = parse_env_int("NFC_SPI_IRQ_OFFSET", 23);
         const int irq_input = parse_env_int("NFC_SPI_IRQ_INPUT", 1);
         const int bss_input = parse_env_int("NFC_SPI_BSS_INPUT", 0);
-        const int rst_active_level = parse_env_int("NFC_SPI_RST_ACTIVE_LEVEL", 0);
+        const bool cap_power_enable = rst_offset == 26 && std::strcmp(chip_path, "/dev/gpiochip0") == 0;
+        const int rst_active_level = cap_power_enable ? 1 : parse_env_int("NFC_SPI_RST_ACTIVE_LEVEL", 0);
+        if (cap_power_enable) pulse_reset = false;
         const int bss_level = parse_env_int("NFC_SPI_BSS_LEVEL", 0);
         const int bss_active_level = bss_level ? 1 : 0;
         const int bss_inactive_level = parse_env_int("NFC_SPI_BSS_INACTIVE_LEVEL", bss_active_level ? 0 : 1) ? 1 : 0;
-        const bool prefer_hw_cs = (spidev_path_.find("/dev/spidev0.2") != std::string::npos);
+        const bool prefer_hw_cs = (spidev_path_ == "/dev/spidev0.2");
 
         bss_active_level_ = bss_active_level;
         bss_inactive_level_ = bss_inactive_level;
         bss_select_settle_us_ = parse_env_int("NFC_SPI_BSS_SELECT_SETTLE_US", 0);
         bss_release_settle_us_ = parse_env_int("NFC_SPI_BSS_RELEASE_SETTLE_US", 0);
-        bss_manual_select_ = (!bss_input) &&
-            (parse_env_int("NFC_SPI_BSS_MANUAL_SELECT", prefer_hw_cs ? 0 : 1) != 0);
+        bss_manual_select_ = !prefer_hw_cs && (!bss_input) &&
+            (parse_env_int("NFC_SPI_BSS_MANUAL_SELECT", 1) != 0);
 
         if (irq_input && irq_line_fd_ < 0) {
             if (!gpio_open_input_line(chip_path, irq_offset, &irq_line_fd_)) {
@@ -936,7 +951,11 @@ private:
             }
         }
 
-        if (bss_input) {
+        if (prefer_hw_cs) {
+            // CS2 belongs to spidev0.2. Do not request, drive or export GPIO22.
+            bss_line_unavailable_ = false;
+            bss_sysfs_gpio_ = -1;
+        } else if (bss_input) {
             if (bss_line_fd_ < 0) {
                 if (!gpio_open_input_line(chip_path, bss_offset, &bss_line_fd_)) {
                     bss_line_unavailable_ = true;
@@ -978,49 +997,97 @@ private:
             bss_sysfs_gpio_ = -1;
         }
 
-        // If BSS line is unavailable, fall back to hardware CS instead of failing transfers.
+        // Software-CS legacy wiring must not silently select kernel CS1
+        // (the CC1101) when NFC's separate CS line cannot be acquired.
         if (bss_manual_select_ && bss_line_fd_ < 0 && bss_sysfs_gpio_ < 0) {
-            bss_manual_select_ = false;
+            const int gpio = parse_env_int("NFC_SPI_BSS_GPIO", -1);
+            if (gpio < 0 || !gpio_set_output_value_sysfs(gpio, bss_inactive_level_)) {
+                bss_line_unavailable_ = true;
+                return false;
+            }
+            bss_sysfs_gpio_ = gpio;
+            bss_line_unavailable_ = false;
         }
 
         if (rst_line_fd_ < 0) {
             if (!gpio_open_output_line(chip_path, rst_offset, rst_active_level, &rst_line_fd_)) {
                 rst_line_unavailable_ = true;
                 const int rst_gpio = parse_env_int("NFC_SPI_RST_GPIO", -1);
-                const int bss_gpio = parse_env_int("NFC_SPI_BSS_GPIO", -1);
-                if (bss_gpio >= 0) {
-                    (void)gpio_set_output_value_sysfs(bss_gpio, bss_inactive_level_);
-                    bss_sysfs_gpio_ = bss_gpio;
-                }
                 if (rst_gpio >= 0) {
-                    rst_sysfs_gpio_ = rst_gpio;
-                    (void)gpio_set_output_value_sysfs(rst_gpio, rst_active_level);
-                    if (pulse_reset) {
+                    // A sysfs fallback to GPIO26 is still POWER_EN, regardless
+                    // of an overridden legacy reset line offset.
+                    const bool supply_gpio = rst_gpio == 26;
+                    bool ok = gpio_set_output_value_sysfs(rst_gpio, supply_gpio ? 1 : rst_active_level);
+                    if (pulse_reset && !supply_gpio && ok) {
                         sleep_ms(5);
-                        (void)gpio_set_output_value_sysfs(rst_gpio, rst_active_level ? 0 : 1);
+                        ok = gpio_set_output_value_sysfs(rst_gpio, rst_active_level ? 0 : 1);
                         sleep_ms(20);
                     }
-                    rst_line_unavailable_ = false;
+                    if (ok) rst_sysfs_gpio_ = rst_gpio;
+                    rst_line_unavailable_ = !ok;
                 }
-                return;
+                return !rst_line_unavailable_;
             }
         }
 
-        rst_line_unavailable_ = false;
-        (void)gpio_set_output_line_value(rst_line_fd_, rst_active_level);
+        bool ok = gpio_set_output_line_value(rst_line_fd_, rst_active_level);
         rst_sysfs_gpio_ = -1;
-        if (pulse_reset) {
+        if (pulse_reset && ok) {
             sleep_ms(5);
-            (void)gpio_set_output_line_value(rst_line_fd_, rst_active_level ? 0 : 1);
+            ok = gpio_set_output_line_value(rst_line_fd_, rst_active_level ? 0 : 1);
             sleep_ms(20);
         }
+        rst_line_unavailable_ = !ok;
+        return ok;
     }
 
-    void prepare_spi_hat_power_gate()
+    static bool ensure_led_level(const char *path, int desired)
     {
-        // Keep ST25R in reset and force bus-select lines before enabling rails,
-        // then release reset after power is stable.
-        configure_st25r_control_lines(false);
+        // A pre-enabled LED may be read-only to this user. Do not require a
+        // write permission when the system has already selected our state.
+        if (FILE *input = std::fopen(path, "r")) {
+            int current = -1;
+            const bool matches = std::fscanf(input, "%d", &current) == 1 &&
+                                 (current != 0) == (desired != 0);
+            std::fclose(input);
+            if (matches) return true;
+        }
+        return write_text_file(path, desired ? "1" : "0") == 0;
+    }
+
+    bool prepare_spi_hat_power_gate()
+    {
+        // Current CardputerZero images expose the kernel-owned EXT5V switch as
+        // an LED. Never bypass it with GPIO5 requests or polarity auto-flips.
+        const char *supply = "/sys/class/leds/ext_5v_out/brightness";
+        if (::access(supply, F_OK) == 0) {
+            const bool ok = rfid_board::enable_cap_shared_power(
+                [&]() {
+                    const char *route = "/sys/class/leds/ext_usb_gpio_fun/brightness";
+                    return ::access(route, F_OK) != 0 || ensure_led_level(route, 0);
+                },
+                [&]() {
+                    return configure_st25r_control_lines(false);
+                },
+                [&]() { return ensure_led_level(supply, 1); });
+            power_gate_enabled_ = ok;
+            power_enable_level_ = ok ? 1 : -1;
+            power_line_target_ = "led:ext_5v_out";
+            pi4io_status_ = "not-applicable";
+            std::fprintf(stderr, "[RFID] CAP power: GPIO route, POWER_EN held high, EXT5V %s (retained)\n",
+                         ok ? "on" : "setup failed");
+            if (!ok) return false;
+            sleep_ms(50);
+            // This is high-only for CAP GPIO26; explicit other reset wiring
+            // may be released now that its supply has settled.
+            return configure_st25r_control_lines(true);
+        }
+
+        // Legacy images/wiring without the LED interface. GPIO26 still must
+        // remain high; a real reset on an explicitly different pin may pulse.
+        if (parse_env_int("NFC_SPI_RST_OFFSET", 26) == 26)
+            rfid_board::cap_supply_retained().store(true);
+        if (!configure_st25r_control_lines(false)) return false;
         power_gate_enabled_ = enable_5vout_before_spi_power_gate(false);
         pi4io_status_ = try_init_pi4io_power_gate();
         if (pi4io_status_ != "ok" && parse_env_int("NFC_SPI_5VOUT_AUTO_FLIP", 1) != 0) {
@@ -1038,7 +1105,7 @@ private:
             }
         }
         sleep_ms(10);
-        configure_st25r_control_lines(true);
+        return configure_st25r_control_lines(true);
     }
 
     bool spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len)
@@ -1496,7 +1563,8 @@ private:
         // SAK-based classification (ISO14443-3)
         if (sak == 0x08 || sak == 0x18 || sak == 0x09 ||
             sak == 0x28 || sak == 0x38 || sak == 0x88 || sak == 0x98) {
-            if (sak == 0x18) return "MFC4K";
+            if (sak == 0x18 || sak == 0x38 || sak == 0x98) return "MFC4K";
+            if (sak == 0x09) return "MFCMini";
             return "MFC1K";
         }
         if (sak == 0x00) {
@@ -1572,16 +1640,10 @@ private:
         sleep_ms(2);
     }
 
-public:
-    bool write_mfc_dump(const std::vector<std::string> &lines, int mode,
-                        const std::string &password, const std::vector<std::string> *keys,
-                        const std::function<void(const std::string&)> &progress, std::string *error)
-    {
-        rfid_board::PanelModeRecovery restore_panel;
+private:
 #if defined(__linux__)
-        if (!is_open()) { if (error) *error="M5 NFC CAP not connected"; return false; }
-        stop_listener();
-        I2cGroveNfcDevice protocol;
+    I2cGroveNfcDevice::St25rBackend st25r_protocol_backend()
+    {
         I2cGroveNfcDevice::St25rBackend io;
         io.write_reg=[this](uint8_t reg,uint8_t value) { return write_reg(reg,value); };
         io.read_reg=[this](uint8_t reg,uint8_t &value) { return read_reg(reg,&value); };
@@ -1607,10 +1669,12 @@ public:
             for (size_t i=0;i+1<compact.size();i+=2) uid.push_back(std::strtoul(compact.substr(i,2).c_str(),nullptr,16));
             sak=std::strtoul(info.sak_hex.c_str(),nullptr,16);return true;
         };
-        io.unlock=[this,&io](const std::string &expected) {
+        // Capture the selection callback by value: this backend outlives the
+        // local io variable, and the write path also uses it for Gen1A unlock.
+        io.unlock=[this,select=io.select](const std::string &expected) {
             for (int retry=0;retry<3;++retry) {
                 std::vector<uint8_t> uid;uint8_t sak=0;
-                if (!io.select(uid,sak)) continue;
+                if (!select(uid,sak)) continue;
                 std::string actual;
                 const char *digits="0123456789ABCDEF";
                 for (uint8_t b:uid) { actual+=digits[b>>4];actual+=digits[b&15]; }
@@ -1620,7 +1684,40 @@ public:
             return false;
         };
         io.read_plain=[this](uint8_t block,uint8_t *p) { return gen1a_read_block(block,p); };
-        protocol.set_st25r_backend(io);
+        return io;
+    }
+#endif
+
+public:
+    bool read_mfc_dump(const std::string &uid_hint, const std::string &tag_type,
+                       const std::vector<std::string> *keys, std::string *magic_type,
+                       std::vector<std::string> &lines,
+                       const std::function<void(const std::string&)> &progress,
+                       std::string *error)
+    {
+        rfid_board::PanelModeRecovery restore_panel;
+#if defined(__linux__)
+        if (!is_open()) { if (error) *error="M5 NFC CAP not connected"; return false; }
+        stop_listener();
+        I2cGroveNfcDevice protocol;
+        protocol.set_st25r_backend(st25r_protocol_backend());
+        return protocol.read_mfc_dump(uid_hint,tag_type,keys,magic_type,lines,progress,error);
+#else
+        if (error) *error="SPI requires Linux";
+        return false;
+#endif
+    }
+
+    bool write_mfc_dump(const std::vector<std::string> &lines, int mode,
+                        const std::string &password, const std::vector<std::string> *keys,
+                        const std::function<void(const std::string&)> &progress, std::string *error)
+    {
+        rfid_board::PanelModeRecovery restore_panel;
+#if defined(__linux__)
+        if (!is_open()) { if (error) *error="M5 NFC CAP not connected"; return false; }
+        stop_listener();
+        I2cGroveNfcDevice protocol;
+        protocol.set_st25r_backend(st25r_protocol_backend());
         return protocol.write_mfc_dump(lines,mode,password,keys,progress,error);
 #else
         if (error) *error="SPI requires Linux";return false;
@@ -2515,12 +2612,13 @@ public:
                     rx3[0], rx3[1], rx3[2]);
             fflush(stderr);
 
-            // Auto-recover path: if MISO is stuck-high before listener start,
-            // pulse RST and re-init the chip once.
+            // If MISO is stuck high, reassert power and re-init once.
+            // GPIO26 must remain high; it is never pulsed as a reset.
             if (ic_enter == 0xFF) {
-                fprintf(stderr, "[NFC-SPI] recover: IC=FF before start, pulsing RST\n");
+                fprintf(stderr, "[NFC-SPI] recover: IC=FF before start, reasserting control lines\n");
                 fflush(stderr);
-                configure_st25r_control_lines(true);
+                if (!configure_st25r_control_lines(true))
+                    return fail("CAP power/control line recovery failed");
                 sleep_ms(5);
                 init_chip();
                 uint8_t ic_after = 0;

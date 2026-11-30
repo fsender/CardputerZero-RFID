@@ -3,6 +3,7 @@ build/
 dist/
 dist_stage/
 dist_mfkey/
+dist_autopwn/
 static_lib
 static_lib_v*.tar.gz
 .sconsign.dblite

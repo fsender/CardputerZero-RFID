@@ -21,7 +21,7 @@
 | 标准 PN532（UART 模块） | UART，115200 | ✓ | ✓ | ✓ | — | — | — |
 | M5 NFC Unit（ST25R3916B） | Grove I²C，0x50 | ✓ | ✓ | ✓ | ✓ | — | — |
 | GroveNFC | Grove I²C，0x48 | ✓ | ✓ | ✓ | ✓ | △ 识别/读取路径 | — |
-| M5 NFC CAP（ST25R3916） | SPI，spidev | ✓ | △ Gen1A 路径 | ✓ | ✓ | — | — |
+| M5 NFC CAP（ST25R3916） | SPI，spidev0.2 | ✓ | ✓ 已知/字典密钥认证；保留 Gen1A | ✓ | ✓ | — | — |
 
 ### 写卡与模拟
 
@@ -45,7 +45,7 @@
 | 标准 PN532（UART 模块） | ✓ | — | — | — | — | — |
 | M5 NFC Unit（ST25R3916B） | ✓ | ✓ 无卡 listener | — | — | — | — |
 | GroveNFC | ✓ | — | — | — | — | — |
-| M5 NFC CAP（ST25R3916） | △ 按读卡路径 | ✓ 无卡 listener | — | — | — | — |
+| M5 NFC CAP（ST25R3916） | ✓ 软件 Crypto1，复用 NFC Unit 引擎 | ✓ 无卡 listener | — | — | — | — |
 
 ## UHF：超高频读卡器
 
@@ -76,3 +76,4 @@
 
 - Gen1A Saved 写入复用解锁会话，每块检查两次 ACK，不进行读回 verify；其余写入模式仍写完后校验。
 - SPI 加密 MFC1K 模拟尚未通过完整重启认证回归，默认禁用，不能按稳定能力发布。
+- CAP 的普通 MFC Dump 已接入 NFC Unit 的软件 Crypto1 认证读取，支持 Mini/1K/4K 几何、A/B 权限回退、失败后重选卡和重认证；仅完整读出块才标记 Dump ready，未知块保留空槽与错误。完整读出不代表所有隐藏密钥均已恢复；只补回实际认证成功的密钥。芯片不自带 PN532 的 MIFARE 认证命令，复用的是协议实现而不是 PN532 固件。未知密钥恢复攻击不在此次适配范围。

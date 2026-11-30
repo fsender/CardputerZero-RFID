@@ -18,6 +18,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <cctype>
 #include <unistd.h>
 #include <pthread.h>
@@ -397,13 +398,18 @@ int main(void)
     }
 #endif
 
-    // Power both expansion connectors before endpoint discovery starts.
+    // The UI/driver chooses GPIO vs USB routing for the selected transport.
+    // Preserve the launcher's routing and restore it after the page is gone.
+    int initial_ext_route = -1;
+    {
+        std::ifstream route("/sys/class/leds/ext_usb_gpio_fun/brightness");
+        int value = -1;
+        if (route >> value) initial_ext_route = value != 0;
+    }
     const bool ext_power = ::nfc_app::NfcTransportFactory::set_ext_5v(true);
-    const bool ext_usb_route = ::nfc_app::NfcTransportFactory::set_ext_usb_route(true);
     const bool grove_power = ::nfc_app::NfcTransportFactory::set_grove_5v(true);
-    std::printf("[RFID] Expansion power: top=%s usb-route=%s grove=%s\n",
-                ext_power ? "on" : "failed", ext_usb_route ? "on" : "failed",
-                grove_power ? "on" : "failed");
+    std::printf("[RFID] Expansion power: top=%s grove=%s (route selected by transport)\n",
+                ext_power ? "on" : "failed", grove_power ? "on" : "failed");
     std::fflush(stdout);
     usleep(500000);
 
@@ -428,7 +434,9 @@ int main(void)
     delete nfc_page;
     lv_deinit();
 
-    ::nfc_app::NfcTransportFactory::set_ext_usb_route(false);
+    if (initial_ext_route >= 0)
+        ::nfc_app::NfcTransportFactory::set_ext_usb_route(initial_ext_route != 0);
+    // set_ext_5v retains CAP's shared SPI supply after any CAP setup attempt.
     ::nfc_app::NfcTransportFactory::set_ext_5v(false);
     ::nfc_app::NfcTransportFactory::set_grove_5v(false);
     return 0;

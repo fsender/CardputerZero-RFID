@@ -11,4 +11,5 @@ if [[ "${1:-}" == --skip-build ]]; then
 else
   CardputerZero=y scons -j"${BUILD_JOBS:-4}"
 fi
+bash tools/build_autopwn.sh
 python3 tools/package_deb.py "$@"

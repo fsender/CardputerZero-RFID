@@ -94,3 +94,40 @@
 - Source release commit: `c3172da`, pushed to `origin/main`.
 - GitHub Release: https://github.com/mtoolstec/CardputerZero-RFID/releases/tag/v1.0.4 (Debian package attached). Application Store update remains pending portal login/submission.
 - AppStore portal submission: accepted under `@whywilson`; automated processing run https://github.com/CardputerZero/packages/actions/runs/43322913050 succeeded. Release PR https://github.com/CardputerZero/packages/pull/283 merged on 2026-11-13 (Asia/Shanghai). The portal's My packages page shows `rfid 1.0.4` as "Merged, index rebuilding…"; APT index visibility may lag the merge.
+
+## CAP display-risk fix candidate (2026-11-30, local only)
+
+- Report: https://github.com/CardputerZero/cardputerzero.github.io/discussions/70#discussioncomment-20016682 (loading hang, white/inverted desktop, CAP not connected; built-in NFC works).
+- Confirmed source mismatch: GPIO26 was treated as active-low reset. The CAP reference uses it as POWER_EN and warns that removing CAP 3.3 V can freeze the shared LCD SPI bus: https://github.com/CardputerZero/Cap-CC1101-NFC/blob/main/src/hal/cardputerzero_cap_power.cpp#L279-L289 . This establishes a hazard, not a reproduced cause of the report's physical inversion.
+- Candidate keeps GPIO26 high during setup/recovery; uses GPIO routing and the system EXT5V LED interface on current images; retains shared supply through disconnect, failed setup, page changes and exit. Clean exit restores the pre-launch GPIO/USB route.
+- Kernel-managed NFC CS2 no longer requests/drives GPIO22. Legacy software-CS setup fails rather than silently selecting CC1101 CS1. LCD CS0 is excluded from discovery and rejected by the NFC driver. Firmware-derived panel-mode recovery remains enabled.
+- Explicit external-control/reset-wiring overrides remain supported. LED states already set correctly do not require write permission. Modern LED-interface failures never fall back to raw GPIO5 or polarity auto-flips.
+- Validation: full ARM64 SCons build passed (label `0fa7b83_1130T0716Z`); host CAP-power and panel-mode tests passed with AddressSanitizer/UndefinedBehaviorSanitizer; CAP test also cross-compiled for ARM64. Independent source review completed. Package extraction matched the rebuilt executable byte-for-byte; dependency metadata checked.
+- Candidate: `build/rfid_1.0.4+capfix1-1_arm64.deb`, package version `1.0.4+capfix1`, ARM64. Includes the corrected system runtime dependencies.
+- Package SHA-256: `a065dd63da8db2c117985798c75b5358de70792daa603974395598a4b1abb306`.
+- Binary SHA-256: `f45c4082b34b2a88236faa6b1b5fb0e90f533cdef3c245db6615f4bc7965802f`.
+- Not installed on the device or published. Previous SSH check reported a changed host key at `192.168.0.110`; verification was not bypassed. Physical GPIO levels, CAP read/listener operation and LCD/launcher colours require a device retest. No claim that the reported inversion or startup hang is resolved.
+- Workspace contained pre-existing AutoPwn changes; the candidate is built from the current workspace, not a clean upstream 1.0.4 tree. No commit or remote publication was made.
+
+## CAP candidate device trial (2026-11-30, pi@192.168.0.123)
+
+- User explicitly authorized uninstall/reinstall on this device. Backed up old installation/package metadata and all nine existing user-data files under `/home/pi/rfid-capfix-backup-20261130-1533/` before removing 1.0.4 and installing `1.0.4+capfix1` through apt. Package and installed executable hashes match the candidate above. Runtime libraries resolve; `dpkg --audit` is clean.
+- OS kernel: `6.18.39+rpt-rpi-v8`, ARM64. Initially only spidev0.1 existed; first launch loaded the existing board overlay successfully and created spidev0.2. Ordinary pi-user launches connected to M5 NFC CAP with chip identity 0x2A.
+- Two corrected lifecycle rounds passed: startup, CAP connect/scan, real keyboard-event tab changes, NTAG213 listener start and dedicated SPI_EMU_STOP, clean SIGTERM exit and relaunch. Scans identified an ISO14443A card and a MIFARE Classic 1K card; no tag writes or dump/save operations were performed. ARM64-native CAP power and panel-mode regression binaries passed.
+- Eleven checked lifecycle stages retained GPIO26 high and EXT5V on, with GPIO routing selected. Exit restored the original route. Factory panel mode 0x21 restoration succeeded in application logs. Snapshots are not continuous electrical measurements.
+- User physically observed the screen and confirmed normal colours, no white background or inversion. Framebuffer captures are supplemental UI evidence, not the basis of that physical-colour claim.
+- Launcher restored to active; repaired package remains installed. All original data files retained; only the current SPI log changed. Test used direct pi-user application launches, not a desktop-icon launch or Store download. Independent-reader RF validation and cold-power-cycle testing were not performed.
+- Local evidence/report: [device trial report](tests/results/capfix-20261130-123/report.md). Generated records are ignored by Git. Device copies remain under `/home/pi/rfid-capfix-test-20261130-verified/`.
+- Initial script misclassified the CAP display name and used the generic STOP command; corrected predicates and dedicated SPI stop were rerun successfully. Original records were retained separately.
+
+## CAP ordinary MFC Dump fix (2026-11-30, installed locally)
+
+- Confirmed regression on the user's ordinary MFC1K: scan showed Normal, but service dispatched every non-Type2/non-ISO15693 SPI dump to the Gen1A backdoor and failed with `Not a Gen1A magic card`.
+- Added bus-independent ST25R MFC reader entry point and reused the NFC Unit host Crypto1/parity/CRC engine over the CAP SPI backend. Includes Mini/1K/4K geometry, user/key-file/cached/default keys, A/B permission fallback, reselect/re-authentication after failures, UID/type guards, complete-vs-partial semantics and authenticated trailer-key restoration. Gen1A, Type2 and ISO15693 paths retained. Backend unlock callback lifetime fixed by capturing the selection function by value.
+- I2C/PN532 service failure paths retain partial data; I2C rejects incomplete MFC results. No full-dump Save on partial results. Unknown masked keys are not fabricated. DESFire application dump remains unsupported.
+- User requested continuous data output: blocks are emitted as read, auth/retry diagnostics go to Ctrl+L, final summary appears only after block rows. New Dump clears old UI output. Regression checks callbacks precede the next hardware read and retries do not insert chatter.
+- Final candidate `build/rfid_1.0.4+capfix2-1_arm64.deb` installed on pi@192.168.0.123. Package SHA-256 `15529d1108d98bee545b29add9886200d141f44988a2c072a2fb75e120afda92`; installed executable SHA-256 `0064a46adcc2e3f41f0dcf0b80cd3167c3011eb6085cdf7fa21ec94ab5ead714` matches rebuilt dist.
+- Host sanitizers and ARM64-native ST25R dump regressions passed; existing Saved-write and PN532-standard regressions passed. Full ARM64 application built successfully; independent integration review completed.
+- Final real ordinary MFC1K test: two full 64/64 dumps in about 3.5 seconds each, matching block-for-block. During Dumping the UI exposed 4/16/28/40/52 blocks before completion. Both data regions contained exactly 64 consecutive rows with no sector/key/retry logs and one final summary. SAVE succeeded; persisted JSON's 64 blocks matched both reads. No tag writes were performed.
+- Device left on final package with APPLaunch active, clean dpkg audit, GPIO26 high, EXT5V on, GPIO route selected. Prior capfix1 physical-colour confirmation remains historical; this round did not solicit another colour observation.
+- Evidence: [ordinary MFC Dump report](tests/results/capdump-20261130-123/report.md). Real RF test covers this 1K card; Mini/4K and uncommon access conditions are covered by mocks, not new physical-card tests. No claim of unknown-key recovery attacks or encrypted MFC emulation. No store publication or git commit performed.
