@@ -650,6 +650,7 @@ public:
         // 0x6a is the onboard IMU — NOT an NFC device, intentionally excluded.
         static const std::pair<uint8_t, const char*> probe_addrs[] = {
             {0x24, "PN532"},
+            {0x28, "RFID2 Unit"},
             {0x50, "NFC Unit"},
             {0x48, "GroveNFC"},
         };

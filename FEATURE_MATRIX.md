@@ -21,6 +21,7 @@
 | 标准 PN532（UART 模块） | UART，115200 | ✓ | ✓ | ✓ | — | — | — |
 | M5 NFC Unit（ST25R3916B） | Grove I²C，0x50 | ✓ | ✓ | ✓ | ✓ | — | — |
 | GroveNFC | Grove I²C，0x48 | ✓ | ✓ | ✓ | ✓ | △ 识别/读取路径 | — |
+| M5Stack RFID2 Unit（WS1850S） | Grove I²C，0x28 | ✓ | ✓ 字典/内置密钥认证 | ✓ GET_VERSION 识别 213/215/216 | — | — | — |
 | M5 NFC CAP（ST25R3916） | SPI，spidev0.2 | ✓ | ✓ 已知/字典密钥认证；保留 Gen1A | ✓ | ✓ | — | — |
 
 ### 写卡与模拟
@@ -32,6 +33,7 @@
 | 标准 PN532（UART 模块） | △ 按协议 | 同标准 PN532 | — | ✓ | ✓ |
 | M5 NFC Unit（ST25R3916B） | △ 按协议 | Gen1A/Gen4；Gen3 禁用 | △ NFC-A/NTAG/MFC listener | — | ✓ |
 | GroveNFC | △ 按协议 | ? | ✓ NTAG/MFC1K/China2/15693 | — | ✓ |
+| M5Stack RFID2 Unit（WS1850S） | ✓ MFC 块 / NTAG 页 | — | — | — | ✓ |
 | M5 NFC CAP（ST25R3916） | Gen1A/Gen4 全块；Normal/Gen3 保留密钥 | Gen1A/Gen3/Gen4 | NTAG JSON；MFC1K 实验且默认禁用 | — | ✓ |
 
 ### Mifare Classic 工具
@@ -45,6 +47,7 @@
 | 标准 PN532（UART 模块） | ✓ | — | — | — | — | — |
 | M5 NFC Unit（ST25R3916B） | ✓ | ✓ 无卡 listener | — | — | — | — |
 | GroveNFC | ✓ | — | — | — | — | — |
+| M5Stack RFID2 Unit（WS1850S） | ✓ | — | — | — | — | — |
 | M5 NFC CAP（ST25R3916） | ✓ 软件 Crypto1，复用 NFC Unit 引擎 | ✓ 无卡 listener | — | — | — | — |
 
 ## UHF：超高频读卡器
@@ -59,6 +62,7 @@
 - 标准 PN532 的 USB 接口指 USB 转串口，当前应用不使用原生 USB/libnfc；UART 模块使用同一 PN532 串口协议。
 - UART 接线、电平和扩展口供电需匹配设备；UART 配置页可设置端口和波特率。
 - I²C 设备按地址和协议识别；SPI 使用 NFC CAP 驱动。ST25R 的 NFC-A listener 不等于完整硬件槽位模拟。
+- RFID2 Unit（WS1850S）为纯读卡器前端：不支持卡模拟、嗅探、NDEF URL 模拟与魔法卡改 UID；ISO15693/FeliCa 未接入（芯片能力所限）。MFC 写回使用硬件 Crypto1 会话，逐块认证与校验。
 - NFC Unit 和 NFC CAP 的 ISO15693 **标签模拟未接入**；读取 ISO15693 与模拟是不同功能。
 - PN532Killer 卡模拟使用硬件槽位；标准 PN532 的 NDEF URL 使用独立目标模式。界面不会把 Killer 当作标准 PN532 的 NDEF 模拟设备。
 - Staticnested：PN532Killer 先使用内置默认密钥和启用的 MIFARE Keys（显式禁用项除外）遍历 Mini/1K/2K/4K 的扇区 A/B，再用认证成功的密钥作为种子恢复未知项；候选密钥必须在原 UID 卡片上重新认证。仅支持参考辅助程序识别的静态 nonce，不适用于所有 Classic 卡。
@@ -72,6 +76,7 @@
 - `main/nfc/nfc_transport.hpp`：设备枚举、USB 身份、串口/I²C/SPI 与供电。
 - `main/nfc/nfc_device_service.hpp`：读写路由、UID 写入限制、模拟、MFkey、UHF bank 操作。
 - `main/nfc/nfc_i2c_device.hpp`、`nfc_spi_device.hpp`：I²C/SPI 具体读卡和 listener 实现。
+- `main/nfc/nfc_rc522_device.hpp`：WS1850S/MFRC522 I²C 驱动（RFID2 Unit @0x28）：ISO14443A 选卡、硬件 Crypto1 认证、MFC/NTAG 读写。
 - `main/ui/components/page_app/ui_app_nfc.hpp`：用户可进入的功能和设备能力限制。
 
 - Gen1A Saved 写入复用解锁会话，每块检查两次 ACK，不进行读回 verify；其余写入模式仍写完后校验。

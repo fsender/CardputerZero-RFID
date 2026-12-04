@@ -7,6 +7,7 @@
 #include "nfc_models.hpp"
 #include "nfc_hex_logger.hpp"
 #include "nfc_crypto1.hpp"
+#include "nfc_rc522_device.hpp"
 
 #include <cerrno>
 #include <cctype>
@@ -126,23 +127,9 @@ static constexpr uint16_t TAG_ADDR_ISO15   = 0x7000;
 static constexpr uint16_t TAG_ADDR_14B     = 0x0000;
 
 // I2C addresses
+static constexpr uint8_t I2C_ADDR_RC522    = 0x28;  // M5Stack RFID2 Unit (WS1850S/MFRC522)
 static constexpr uint8_t I2C_ADDR_GROVENFC = 0x48;
 static constexpr uint8_t I2C_ADDR_NFCUNIT  = 0x50;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CardInfo — simplified card read result (corresponds to grove_nfc::CardInfo)
-// ─────────────────────────────────────────────────────────────────────────────
-struct I2cCardInfo {
-    bool        valid    = false;
-    std::string protocol;   // "MFC1K","MFC4K","NTAG213","NTAG215","NTAG216",
-                            // "MFUL","DESFire","ISO14443A","ISO14443B",
-                            // "ISO15693","FeliCa","None"
-    std::string uid;        // uppercase hex, e.g. "04:AB:CD:EF"
-    std::string detail;     // human-readable card details
-    std::string atqa_hex;   // uppercase hex, e.g. "0004"
-    std::string sak_hex;    // uppercase hex, e.g. "08"
-    std::string magic_type; // "Gen1A" / "Gen3" / "Gen4" / ""
-};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // I2cGroveNfcDevice
@@ -201,6 +188,18 @@ public:
         addr_ = addr;
         bus_path_ = bus_path;
 
+        // M5Stack RFID2 Unit (WS1850S/MFRC522 @0x28) has its own register
+        // protocol — handled by the dedicated RC522 backend.
+        if (addr == I2C_ADDR_RC522) {
+            std::string rc_err;
+            if (!rc522_.open(bus_path, addr, &rc_err)) {
+                if (error) *error = rc_err;
+                return false;
+            }
+            if (error) error->clear();
+            return true;
+        }
+
         fd_ = ::open(bus_path.c_str(), O_RDWR);
         if (fd_ < 0) {
             if (error) *error = std::string("open ") + bus_path + ": " + std::strerror(errno);
@@ -231,6 +230,9 @@ public:
 
     void close()
     {
+        if (rc522_.is_open()) {
+            rc522_.close();
+        }
         if (fd_ >= 0) {
             if (is_nfc_unit()) {
                 nfcunit_stop_listener();
@@ -241,14 +243,16 @@ public:
         }
     }
 
-    bool is_open() const { return fd_ >= 0; }
+    bool is_open() const { return fd_ >= 0 || rc522_.is_open(); }
     bool is_nfc_unit() const { return addr_ == I2C_ADDR_NFCUNIT; }
+    bool is_rc522() const { return addr_ == I2C_ADDR_RC522; }
     uint8_t addr() const { return addr_; }
     const std::string &bus_path() const { return bus_path_; }
 
     DeviceKind device_kind() const {
         if (addr_ == I2C_ADDR_NFCUNIT) return DeviceKind::NFCUnit;
         if (addr_ == I2C_ADDR_GROVENFC) return DeviceKind::GroveNFC;
+        if (addr_ == I2C_ADDR_RC522) return DeviceKind::Rfid2Unit;
         return DeviceKind::Unknown;
     }
 
@@ -261,6 +265,11 @@ public:
         card.magic_type.clear();
         card.atqa_hex.clear();
         card.sak_hex.clear();
+
+        if (is_rc522()) {
+            // M5Stack RFID2 Unit (WS1850S/MFRC522).
+            return rc522_.read_card(card);
+        }
 
         if (is_nfc_unit()) {
             // M5 NFC Unit (ST25R3916B at 0x50) uses a completely different I2C
@@ -296,6 +305,11 @@ public:
         if (!is_open()) {
             if (error) *error = "I2C device not open";
             return false;
+        }
+
+        if (is_rc522()) {
+            return rc522_.dump_card(protocol, uid_hint, tag_type, mfc_key_hex,
+                                    out_lines, progress, error);
         }
 
         if (!is_nfc_unit()) {
@@ -366,6 +380,9 @@ public:
         if (!is_open()) {
             if (error) *error = "I2C device not open";
             return false;
+        }
+        if (is_rc522()) {
+            return rc522_.write_card(protocol, tag_type, lines, mfc_key_hex, progress, error);
         }
         if (!is_nfc_unit()) {
             if (error) *error = "Write is only supported on NFC Unit";
@@ -1409,6 +1426,7 @@ private:
     int      fd_   = -1;
     uint8_t  addr_ = 0;
     std::string bus_path_;
+    Rc522Device rc522_;   // WS1850S/MFRC522 backend (RFID2 Unit @0x28)
     bool nfcunit_listener_running_ = false;
     bool nfcunit_listener_target_active_ = false;
     bool nfcunit_listener_wakeup_ = false;

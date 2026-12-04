@@ -667,7 +667,8 @@ private:
                kind == nfc_app::DeviceKind::UHFReader ||
                kind == nfc_app::DeviceKind::GroveNFC ||
                kind == nfc_app::DeviceKind::NFCUnit ||
-               kind == nfc_app::DeviceKind::ST25RNFC;
+               kind == nfc_app::DeviceKind::ST25RNFC ||
+               kind == nfc_app::DeviceKind::Rfid2Unit;
     }
 
     int read_scroll_max_offset() const

@@ -37,6 +37,7 @@ enum class DeviceKind {
     GroveNFC,      // GroveNFC at I2C 0x48 (register-based, emulation supported)
     NFCUnit,       // M5Stack NFC Unit at I2C 0x50 (read-only on Linux)
     ST25RNFC,      // M5 NFC CAP (ST25R3916 over SPI)
+    Rfid2Unit,     // M5Stack RFID2 Unit at I2C 0x28 (WS1850S/MFRC522, reader only)
 };
 
 inline const char *to_string(DeviceKind value)
@@ -51,6 +52,7 @@ inline const char *to_string(DeviceKind value)
     case DeviceKind::GroveNFC:    return "GroveNFC";
     case DeviceKind::NFCUnit:     return "NFC Unit";
     case DeviceKind::ST25RNFC:    return "M5 NFC CAP";
+    case DeviceKind::Rfid2Unit:   return "RFID2 Unit";
     default:                      return "?";
     }
 }
@@ -71,6 +73,21 @@ struct DeviceProbeResult {
     std::string   firmware;        // "PN532 v1.6"  or ""
     std::string   error;
     bool          probing    = false;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// I2cCardInfo — simplified card read result (corresponds to grove_nfc::CardInfo)
+// ─────────────────────────────────────────────────────────────────────────────
+struct I2cCardInfo {
+    bool        valid    = false;
+    std::string protocol;   // "MFC1K","MFC4K","NTAG213","NTAG215","NTAG216",
+                            // "MFUL","DESFire","ISO14443A","ISO14443B",
+                            // "ISO15693","FeliCa","None"
+    std::string uid;        // uppercase hex, e.g. "04:AB:CD:EF"
+    std::string detail;     // human-readable card details
+    std::string atqa_hex;   // uppercase hex, e.g. "0004"
+    std::string sak_hex;    // uppercase hex, e.g. "08"
+    std::string magic_type; // "Gen1A" / "Gen3" / "Gen4" / ""
 };
 
 enum class AttackMethod {
