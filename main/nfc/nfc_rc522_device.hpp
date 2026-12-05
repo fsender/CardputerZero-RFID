@@ -159,11 +159,12 @@ public:
             return false;
         }
 
-        // Register-address byte format detection.  The datasheet figure shows
-        // (reg<<1) in bits[6:1]; some bridges present the raw register number.
+        // Register-address byte format detection.  Bruce — field-proven on
+        // the very same module — sends the raw register number; the MFRC522
+        // datasheet variant ((reg<<1) in bits[6:1]) remains the fallback.
         // Probe both encodings against VersionReg and verify with a
         // write/read-back of TxASKReg before accepting one.
-        fmt_shift1_ = true;
+        fmt_shift1_ = false;
         if (!detect_register_format()) {
             ::close(fd_);
             fd_ = -1;
@@ -414,24 +415,40 @@ private:
 
     bool init_reader()
     {
-        // Soft reset and wait for startup.
+        // Soft reset and wait for startup — MFRC522v2 PCD_Reset(): fixed
+        // 50 ms stall first, then poll the PowerDown bit (up to 3 × 50 ms).
         if (!reg_write(rc522_reg::CommandReg, rc522_cmd::SoftReset)) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        for (int i = 0; i < 20; ++i) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             uint8_t v = 0;
             if (reg_read(rc522_reg::CommandReg, v) && !(v & 0x10)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
+        // Register recipe mirrors the field-proven Bruce firmware init
+        // (RFID2.cpp + Arduino_MFRC522v2 PCD_Init()).  WS1850S clone silicon
+        // cannot be trusted to come out of reset with the datasheet defaults,
+        // so every REQA-relevant register is forced rather than inherited.
+        // Reset baud rates and framing:
+        if (!reg_write(rc522_reg::TxModeReg, 0x00)) return false;   // ISO14443A @ 106 kBd, CRC on
+        if (!reg_write(rc522_reg::RxModeReg, 0x00)) return false;   // 106 kBd receiver, rx-multiple off
+        if (!reg_write(rc522_reg::ModWidthReg, 0x26)) return false; // standard modulation width
         // Timer: TAuto=1, prescaler 0x0A9 → ~40 kHz, reload 1000 → ~25 ms.
         if (!reg_write(rc522_reg::TModeReg, 0x80)) return false;
         if (!reg_write(rc522_reg::TPrescalerReg, 0xA9)) return false;
         if (!reg_write(rc522_reg::TReloadRegH, 0x03)) return false;
         if (!reg_write(rc522_reg::TReloadRegL, 0xE8)) return false;
-        // 100% ASK modulation, CRC preset 0x6363, internal RF antenna driver.
+        // 100% ASK modulation, CRC preset 0x6363.
         if (!reg_write(rc522_reg::TxASKReg, 0x40)) return false;
         if (!reg_write(rc522_reg::ModeReg, 0x3D)) return false;
-        return antenna_on();
+        if (!antenna_on()) return false;
+        // Bruce RFID2::begin(): I²C units explicitly force maximum receiver
+        // gain — RxGain[2:0]=111b in RFCfgReg bits[6:4].  Relying on the
+        // reset default left this to chance on clone silicon.
+        set_antenna_gain_max();
+        // MFRC522v2 PCD_Init(): "some boards need more time after init" —
+        // 4 ms settle before the first transceive.
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        return true;
     }
 
     bool antenna_on()
@@ -447,6 +464,17 @@ private:
         uint8_t v = 0;
         if (!reg_read(rc522_reg::TxControlReg, v)) return false;
         return reg_write(rc522_reg::TxControlReg, static_cast<uint8_t>(v & ~0x03));
+    }
+
+    // Force maximum receiver gain — RFCfgReg RxGain[2:0] lives in bits[6:4]
+    // (MFRC522 table 98; same field layout in Bruce/MFRC522v2 and
+    // M5Unit-RFID, both field-proven with this module).
+    void set_antenna_gain_max()
+    {
+        uint8_t v = 0;
+        if (!reg_read(rc522_reg::RFCfgReg, v)) return;
+        (void)reg_write(rc522_reg::RFCfgReg,
+                        static_cast<uint8_t>((v & ~0x70) | (0x07 << 4)));
     }
 
     void stop_crypto()
@@ -532,10 +560,19 @@ private:
     {
         uint8_t rx[5];
         size_t rx_len = 0;
+        // MFRC522v2 PICC_REQA_or_WUPA clears CollReg ValuesAfterColl before
+        // every short frame.
+        auto clear_coll_valid = [this]() {
+            uint8_t coll = 0;
+            if (reg_read(rc522_reg::CollReg, coll))
+                (void)reg_write(rc522_reg::CollReg, static_cast<uint8_t>(coll & ~0x80));
+        };
+        clear_coll_valid();
         // REQA = 7-bit short frame, no CRC.
         static const uint8_t reqa = 0x26;
         if (!transceive(&reqa, 1, 7, false, false, rx, sizeof(rx), rx_len)) {
             // Try WUPA as well (covers halted cards).
+            clear_coll_valid();
             static const uint8_t wupa = 0x52;
             if (!transceive(&wupa, 1, 7, false, false, rx, sizeof(rx), rx_len)) return false;
         }
