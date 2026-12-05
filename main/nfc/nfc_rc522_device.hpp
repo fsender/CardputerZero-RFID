@@ -193,6 +193,40 @@ public:
     bool is_open() const { return fd_ >= 0; }
     uint8_t version() const { return version_; }
 
+    // ── Low-level register I/O (public for diagnostics) ──────────────────────
+
+    // CRC_A via the chip's CRC engine (public for diagnostics/self-test).
+    bool calc_crc(const uint8_t *data, size_t len, uint8_t out[2])
+    {
+        if (!reg_write(rc522_reg::CommandReg, rc522_cmd::Idle)) return false;
+        if (!reg_write(rc522_reg::DivIrqReg, 0x04)) return false;   // clear CRCIRq
+        if (!reg_write(rc522_reg::FIFOLevelReg, 0x80)) return false; // flush FIFO
+        if (!fifo_write(data, len)) return false;
+        if (!reg_write(rc522_reg::CommandReg, rc522_cmd::CalcCRC)) return false;
+        for (int i = 0; i < 60; ++i) {
+            uint8_t irq = 0;
+            if (!reg_read(rc522_reg::DivIrqReg, irq)) return false;
+            if (irq & 0x04) {   // CRCIRq
+                return reg_read(rc522_reg::CRCResultRegH, out[1]) &&
+                       reg_read(rc522_reg::CRCResultRegL, out[0]);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    bool reg_write(uint8_t reg, uint8_t val)
+    {
+        uint8_t buf[2] = {reg_addr_byte(reg), val};
+        return i2c_xfer(buf, 2, nullptr, 0);
+    }
+
+    bool reg_read(uint8_t reg, uint8_t &val)
+    {
+        uint8_t a = reg_addr_byte(reg);
+        return i2c_xfer(&a, 1, &val, 1);
+    }
+
     // ── card scanning ────────────────────────────────────────────────────────
 
     // Detect and select one ISO14443A card; fills protocol/uid/atqa/sak.
@@ -322,18 +356,6 @@ private:
         return fmt_shift1_ ? static_cast<uint8_t>((reg & 0x3F) << 1) : reg;
     }
 
-    bool reg_write(uint8_t reg, uint8_t val)
-    {
-        uint8_t buf[2] = {reg_addr_byte(reg), val};
-        return i2c_xfer(buf, 2, nullptr, 0);
-    }
-
-    bool reg_read(uint8_t reg, uint8_t &val)
-    {
-        uint8_t a = reg_addr_byte(reg);
-        return i2c_xfer(&a, 1, &val, 1);
-    }
-
     bool fifo_write(const uint8_t *data, size_t len)
     {
         uint8_t buf[66];
@@ -414,25 +436,6 @@ private:
         uint8_t v = 0;
         if (reg_read(rc522_reg::Status2Reg, v))
             (void)reg_write(rc522_reg::Status2Reg, static_cast<uint8_t>(v & ~RC522_STATUS2_CRYPTO1));
-    }
-
-    bool calc_crc(const uint8_t *data, size_t len, uint8_t out[2])
-    {
-        if (!reg_write(rc522_reg::CommandReg, rc522_cmd::Idle)) return false;
-        if (!reg_write(rc522_reg::DivIrqReg, 0x04)) return false;   // clear CRCIRq
-        if (!reg_write(rc522_reg::FIFOLevelReg, 0x80)) return false; // flush FIFO
-        if (!fifo_write(data, len)) return false;
-        if (!reg_write(rc522_reg::CommandReg, rc522_cmd::CalcCRC)) return false;
-        for (int i = 0; i < 60; ++i) {
-            uint8_t irq = 0;
-            if (!reg_read(rc522_reg::DivIrqReg, irq)) return false;
-            if (irq & 0x04) {   // CRCIRq
-                return reg_read(rc522_reg::CRCResultRegH, out[1]) &&
-                       reg_read(rc522_reg::CRCResultRegL, out[0]);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
     }
 
     // Transceive one frame.  `tx_last_bits` = valid bits in the last TX byte.
