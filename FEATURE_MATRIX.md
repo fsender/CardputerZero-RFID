@@ -21,7 +21,7 @@
 | 标准 PN532（UART 模块） | UART，115200 | ✓ | ✓ | ✓ | — | — | — |
 | M5 NFC Unit（ST25R3916B） | Grove I²C，0x50 | ✓ | ✓ | ✓ | ✓ | — | — |
 | GroveNFC | Grove I²C，0x48 | ✓ | ✓ | ✓ | ✓ | △ 识别/读取路径 | — |
-| M5Stack RFID2 Unit（WS1850S） | Grove I²C，0x28 | ✓ | ✓ 字典/内置密钥认证 | ✓ GET_VERSION 识别 213/215/216 | — | — | — |
+| M5Stack RFID2 Unit（WS1850S） | Grove I²C，0x28 | ✓ A 全量；B 识别（PUPI） | ✓ 字典/内置密钥认证 | ✓ GET_VERSION 识别 213/215/216 | — | — | — |
 | M5 NFC CAP（ST25R3916） | SPI，spidev0.2 | ✓ | ✓ 已知/字典密钥认证；保留 Gen1A | ✓ | ✓ | — | — |
 
 ### 写卡与模拟

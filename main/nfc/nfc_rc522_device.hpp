@@ -93,6 +93,7 @@ namespace rc522_reg {
     constexpr uint8_t DemodReg       = 0x19;
     constexpr uint8_t MfTxReg        = 0x1C;
     constexpr uint8_t MfRxReg        = 0x1D;
+    constexpr uint8_t TypeBReg       = 0x1E;
     constexpr uint8_t CRCResultRegH  = 0x21;
     constexpr uint8_t CRCResultRegL  = 0x22;
     constexpr uint8_t ModWidthReg    = 0x24;
@@ -244,8 +245,9 @@ public:
         stop_crypto();
         uint16_t atqa = 0;
         if (!picc_request_a(atqa)) {
-            // No card in the field (timeout) — not an error.
-            return false;
+            // Nothing on NFC-A polling — try ISO14443B before concluding
+            // "no card" (some ID/bank cards are Type B only).
+            return picc_request_b(card);
         }
 
         std::vector<uint8_t> uid;
@@ -524,6 +526,71 @@ private:
         if (rx_len < 2) return false;
         atqa = static_cast<uint16_t>(rx[0] | (rx[1] << 8));
         return true;
+    }
+
+    // ── ISO14443B (detection only) ──────────────────────────────────────────
+    // Register recipe mirrors the M5Unit-RFID WS1850S NFC-B configuration:
+    // CRC preset 0xFFFF (CRC_B), Tx/Rx framing 0b11, TypeBReg 0x10 (lenient
+    // SOF/EOF), 8-30% ASK modulation instead of 100%.
+
+    bool configure_nfcb()
+    {
+        antenna_off();
+        stop_crypto();
+        uint8_t mode = 0;
+        if (!reg_read(rc522_reg::ModeReg, mode)) return false;
+        if (!reg_write(rc522_reg::ModeReg,
+                       static_cast<uint8_t>((mode & 0xFC) | 0x03))) return false;
+        if (!reg_write(rc522_reg::TxModeReg, 0x03)) return false;
+        if (!reg_write(rc522_reg::RxModeReg, 0x03)) return false;
+        if (!reg_write(rc522_reg::TypeBReg, 0x10)) return false;
+        if (!reg_write(rc522_reg::TxASKReg, 0x00)) return false;
+        if (!reg_write(rc522_reg::CWGsPReg, 0x3F)) return false;
+        if (!reg_write(rc522_reg::ModGsPReg, 0x20)) return false;
+        return antenna_on();
+    }
+
+    bool configure_nfca()
+    {
+        antenna_off();
+        stop_crypto();
+        if (!reg_write(rc522_reg::ModeReg, 0x3D)) return false;   // CRC_A preset
+        if (!reg_write(rc522_reg::TxModeReg, 0x00)) return false;
+        if (!reg_write(rc522_reg::RxModeReg, 0x00)) return false;
+        if (!reg_write(rc522_reg::TypeBReg, 0x00)) return false;
+        if (!reg_write(rc522_reg::TxASKReg, 0x40)) return false;
+        return antenna_on();
+    }
+
+    // WUPB/REQB → ATQB.  Returns true and fills the card (PUPI as UID) when a
+    // Type B card answers.  Always restores the NFC-A configuration.
+    bool picc_request_b(I2cCardInfo &card)
+    {
+        if (!configure_nfcb()) return false;
+        bool found = false;
+        for (uint8_t param : {static_cast<uint8_t>(0x08), static_cast<uint8_t>(0x00)}) {
+            // WUPB (param bit3 set) first, then REQB.
+            const uint8_t cmd[3] = {0x05, 0x00, param};
+            uint8_t rx[16];
+            size_t rx_len = 0;
+            if (transceive(cmd, 3, 0, true, false, rx, sizeof(rx), rx_len) &&
+                rx_len >= 12 && rx[0] == 0x50) {
+                std::vector<uint8_t> pupi(rx + 1, rx + 5);
+                card.valid = true;
+                card.protocol = "ISO14443B";
+                card.uid = uid_colon_hex(pupi);
+                card.atqa_hex.clear();
+                card.sak_hex.clear();
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "PUPI=%s (ISO14443B ATQB)",
+                              card.uid.c_str());
+                card.detail = detail;
+                found = true;
+                break;
+            }
+        }
+        configure_nfca();
+        return found;
     }
 
     // Full cascade anticollision + select.  Returns UID bytes and final SAK.
