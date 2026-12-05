@@ -8,6 +8,7 @@
 #include "nfc_hex_logger.hpp"
 #include "nfc_crypto1.hpp"
 #include "nfc_rc522_device.hpp"
+#include "nfc_transport.hpp"
 
 #include <cerrno>
 #include <cctype>
@@ -211,16 +212,33 @@ public:
             fd_ = -1;
             return false;
         }
-        // Probe: try to read firmware version register — if it fails the device isn't there.
-        uint16_t fw = readSysReg(i2c_reg::FW_VER);
-        if (fw == 0 && errno != 0) {
-            // Attempt a raw 1-byte read as ping (same as GroveNFC::ping)
+        // Protocol-aware probe.  The legacy GroveNFC register probe writes a
+        // 16-bit register address before reading — aimed at the ST25R3916
+        // (0x50) those bytes land in IO_CONF1 (A-space reg 0x00) and switch
+        // its serial interface into 1.8V mode, which makes the chip
+        // intermittently deaf to 3.3V signalling.  Probe the NFC Unit with a
+        // plain 1-byte address-ACK read (i2cdetect's byte-read probe); other
+        // addresses keep the legacy flow (reg 0x00 is reserved on MFRC522
+        // silicon, so the write is harmless there).
+        if (addr == I2C_ADDR_NFCUNIT) {
             uint8_t dummy = 0;
             if (::read(fd_, &dummy, 1) < 0) {
                 if (error) *error = std::string("probe 0x") + hex8(addr) + " on " + bus_path + ": no device";
                 ::close(fd_);
                 fd_ = -1;
                 return false;
+            }
+        } else {
+            uint16_t fw = readSysReg(i2c_reg::FW_VER);
+            if (fw == 0 && errno != 0) {
+                // Attempt a raw 1-byte read as ping (same as GroveNFC::ping)
+                uint8_t dummy = 0;
+                if (::read(fd_, &dummy, 1) < 0) {
+                    if (error) *error = std::string("probe 0x") + hex8(addr) + " on " + bus_path + ": no device";
+                    ::close(fd_);
+                    fd_ = -1;
+                    return false;
+                }
             }
         }
         // ST25R3916B (M5 NFC Unit): run the vendor boot sequence once per
@@ -239,8 +257,10 @@ public:
 
     void close()
     {
+        bool had_open = false;
         if (rc522_.is_open()) {
             rc522_.close();
+            had_open = true;
         }
         if (fd_ >= 0) {
             if (is_nfc_unit()) {
@@ -249,10 +269,28 @@ public:
             stopRF();
             ::close(fd_);
             fd_ = -1;
+            had_open = true;
         }
+        // Leave the Grove pins isolated from I2C1 when a live session is
+        // really torn down, so a clamping module can never take the onboard
+        // keyboard down with it.  open() calls close() first as hygiene on
+        // an idle object — that must NOT flip the mux state the caller set.
+        if (had_open) grove_isolate();
     }
 
     bool is_open() const { return fd_ >= 0 || rc522_.is_open(); }
+
+    // ── Grove exposure-window management ───────────────────────────────────
+    // The onboard keyboard (TCA8418), battery gauge, RTC and audio codec share
+    // I2C1 with the Grove port through the FSW7227 mux.  A misbehaving module
+    // can clamp SDA and starve the whole bus — the visible symptom is a dead
+    // keyboard across the entire UI.  Keep the mux in the isolated (UART)
+    // position outside actual NFC transactions, isolate IMMEDIATELY whenever
+    // a transaction fails, and only hold the bus joined for the duration of
+    // one operation window: the onboard devices then resume within
+    // milliseconds instead of waiting for a module power-cycle.
+    void grove_join()    { NfcTransportFactory::grove_gpio_enable_bcm(4, true); }
+    void grove_isolate() { NfcTransportFactory::grove_gpio_enable_bcm(4, false); }
     bool is_nfc_unit() const { return addr_ == I2C_ADDR_NFCUNIT; }
     bool is_rc522() const { return addr_ == I2C_ADDR_RC522; }
     uint8_t addr() const { return addr_; }
@@ -270,6 +308,17 @@ public:
     // Try to read any card type (ISO14443A > ISO14443B > ISO15693 > FeliCa).
     // Returns true if a card was found.
     bool readCard(I2cCardInfo &card)
+    {
+        // Exposure window: the Grove mux joins I2C1 only for this transaction,
+        // then isolates again — a clamping module can never hold the shared
+        // bus (and the onboard keyboard) hostage between scan iterations.
+        grove_join();
+        const bool ok = readCard_joined(card);
+        grove_isolate();   // frees host-side SDA instantly if the module wedged
+        return ok;
+    }
+
+    bool readCard_joined(I2cCardInfo &card)
     {
         card.magic_type.clear();
         card.atqa_hex.clear();
@@ -301,6 +350,25 @@ public:
 
     // Dump card content as hex lines based on protocol + UID from last scan.
     bool dumpCard(ProtocolKind protocol,
+                  const std::string &uid_hint,
+                  const std::string &tag_type,
+                  const std::vector<std::string> *mfc_key_hex,
+                  std::string *magic_type,
+                  std::vector<std::string> &out_lines,
+                  const std::function<void(const std::string &)> *progress = nullptr,
+                  std::string *error = nullptr)
+    {
+        // Exposure window (see readCard): join for the dump, isolate after —
+        // the onboard keyboard regains its bus within one operation window
+        // even if the module clamps SDA mid-dump.
+        grove_join();
+        const bool ok = dumpCard_joined(protocol, uid_hint, tag_type, mfc_key_hex,
+                                         magic_type, out_lines, progress, error);
+        grove_isolate();
+        return ok;
+    }
+
+    bool dumpCard_joined(ProtocolKind protocol,
                   const std::string &uid_hint,
                   const std::string &tag_type,
                   const std::vector<std::string> *mfc_key_hex,
@@ -380,6 +448,21 @@ public:
     // Returns true on full success; partial writes return false (some blocks may
     // have been written before failure).
     bool writeCard(ProtocolKind protocol,
+                   const std::string &tag_type,
+                   const std::vector<std::string> &lines,
+                   const std::vector<std::string> *mfc_key_hex = nullptr,
+                   const std::function<void(const std::string &)> *progress = nullptr,
+                   std::string *error = nullptr)
+    {
+        // Exposure window (see readCard).
+        grove_join();
+        const bool ok = writeCard_joined(protocol, tag_type, lines, mfc_key_hex,
+                                         progress, error);
+        grove_isolate();
+        return ok;
+    }
+
+    bool writeCard_joined(ProtocolKind protocol,
                    const std::string &tag_type,
                    const std::vector<std::string> &lines,
                    const std::vector<std::string> *mfc_key_hex = nullptr,

@@ -1314,11 +1314,29 @@ public:
 
                 i2c_device_ = std::make_unique<I2cGroveNfcDevice>();
                 std::string i2c_error;
-                if (!i2c_device_->open(bus, addr, &i2c_error)) {
+                bool i2c_open_ok = i2c_device_->open(bus, addr, &i2c_error);
+                if (!i2c_open_ok) {
+                    // The bus may be wedged by a confused/unpowered module
+                    // (SDA clamp): physical isolation + rail power-cycle
+                    // on the hardware-verified long schedule, then one
+                    // retry (see nfcunit_reopen_i2c_for_worker).
+                    i2c_device_.reset();
+                    NfcTransportFactory::grove_gpio_enable_bcm(4, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    NfcTransportFactory::set_grove_5v(false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+                    NfcTransportFactory::set_grove_5v(true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+                    NfcTransportFactory::grove_gpio_enable_bcm(4, true);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    i2c_device_ = std::make_unique<I2cGroveNfcDevice>();
+                    i2c_open_ok = i2c_device_->open(bus, addr, &i2c_error);
+                    if (!i2c_open_ok) i2c_device_.reset();
+                }
+                if (!i2c_open_ok) {
                     connection_.connected = false;
                     connection_.device_kind = DeviceKind::NotConnected;
                     connection_.detail = "I2C open failed: " + i2c_error;
-                    i2c_device_.reset();
                 } else {
                     connection_.device_kind = i2c_device_->device_kind();
                     connection_.pn532_ready = true;
@@ -2274,6 +2292,7 @@ public:
         }
 
         // Stop any active listener/emulation before switching to reader mode
+        i2c_dev->grove_join();   // prep needs the bus; writeCard isolates after
         i2c_dev->nfcunit_stop_listener();
         // Initialize ST25R3916B for reader mode if not yet configured
         i2c_dev->nfcunit_init_reader();
@@ -4892,6 +4911,25 @@ private:
 
         if (old_device) old_device->close();
 
+        // Bus-wedge self-heal (hardware-verified on CardputerZero): a
+        // confused or unpowered Grove module can clamp SDA and wedge the
+        // whole I2C1 bus — rail writes then fail because they go through
+        // the wedged bus (M5IOE1 expander).  The mux select pin is a SoC
+        // GPIO and stays drivable while the bus is stuck: isolating the
+        // Groove pins first releases the host-side lines (onboard keyboard
+        // resumes within milliseconds), after which the rail power-cycle
+        // reaches the module and resets it clean.  Delays follow the
+        // hardware-verified schedule: the module's decoupling needs >1 s
+        // of rail-off to actually lose power.
+        NfcTransportFactory::grove_gpio_enable_bcm(4, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        NfcTransportFactory::set_grove_5v(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+        NfcTransportFactory::set_grove_5v(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        NfcTransportFactory::grove_gpio_enable_bcm(4, true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
         std::string bus;
         uint8_t addr = 0;
         if (!parse_i2c_endpoint_path(endpoint.path, &bus, &addr)) {
@@ -4904,11 +4942,13 @@ private:
             return false;
         }
 
-        NfcTransportFactory::set_grove_5v(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        NfcTransportFactory::grove_gpio_enable_bcm(4, true);
-        NfcTransportFactory::set_grove_5v(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(260));
+        // NOTE: the legacy sequence here toggled the rail OFF first and then
+        // joined the Grove mux WHILE THE MODULE WAS STILL UNPOWERED — that
+        // is exactly the SDA-clamp condition that wedges the whole shared
+        // I2C1 bus on this board (the onboard keyboard dies with it).
+        // The recovery block above already restores power in the safe
+        // order (isolate -> off -> on -> join), so the probe can proceed
+        // directly.
 
         auto new_device = std::make_unique<I2cGroveNfcDevice>();
         std::string i2c_error;
@@ -4971,6 +5011,7 @@ private:
             connection_.connected = false;
             connection_.device_kind = DeviceKind::NotConnected;
             if (error) *error = std::string("I2C reopen failed: ") + i2c_error;
+            i2c_device_.reset();   // close() isolates the Grove pins
             return false;
         }
 
