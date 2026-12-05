@@ -223,6 +223,15 @@ public:
                 return false;
             }
         }
+        // ST25R3916B (M5 NFC Unit): run the vendor boot sequence once per
+        // power-on/open.  Without it the chip accepts register writes and
+        // reports TX-end IRQs but the RF driver stays silent, and field-on
+        // attempts can wedge the whole I2C1 bus (verified on hardware).
+        if (addr == I2C_ADDR_NFCUNIT) {
+            if (!st25r_vendor_boot()) {
+                NfcHexLog::get().log_event("nfc", "ST25R vendor boot incomplete");
+            }
+        }
         if (error) error->clear();
         return true;
 #endif
@@ -2962,25 +2971,107 @@ private:
         return true;
     }
 
+    // Space-B register write: single transaction [0xFB, reg, val] (per RFAL
+    // st25r3916_com.cpp I2C wire format).  The correlator and over/undershoot
+    // protection registers live in Space B.
+    bool st25r_write_b(uint8_t reg, uint8_t val)
+    {
+        uint8_t b[3] = {0xFB, static_cast<uint8_t>(reg & 0x3F), val};
+        return ::write(fd_, b, 3) == 3;
+    }
+
+    // Vendor boot sequence, replicated from UnitST25R3916::begin() of the
+    // M5Unit-NFC reference driver at the I2C wire level.  Purpose per step is
+    // annotated; the sequence is what makes the reader functional on this
+    // module family (verified: first REQA burst returns ATQA after boot).
+    bool st25r_vendor_boot()
+    {
+        if (fd_ < 0) return false;
+        if (!st25r_cmd(0xC2)) return false;                     // STOP_ALL_ACTIVITIES
+        {
+            uint8_t op = 0;
+            if (st25r_read_reg(0x02, op))                       // clear tx_en|rx_en
+                (void)st25r_write_reg(0x02, static_cast<uint8_t>(op & ~0x48u));
+        }
+        delay_ms(2);
+        if (!st25r_cmd(0xC1)) return false;                      // SET_DEFAULT
+        delay_ms(5);
+        {   // TEST_ACCESS: thermal-protection unlock {0x04, 0x10}
+            uint8_t b[3] = {0xFC, 0x04, 0x10};
+            if (::write(fd_, b, 3) != 3) return false;
+        }
+        // IO config: I2C + io_drv_lvl (IO_CONF1); sup3v for 3.3V supply (IO_CONF2).
+        if (!st25r_write_reg(0x00, 0x04)) return false;
+        if (!st25r_write_reg(0x01, 0x80)) return false;
+        if (!st25r_write_reg(0x28, 0xD0)) return false;         // TX_DRIVER d_rat
+        // AAT enable sequence
+        if (!st25r_change_bits(0x00, 0x07, 0)) return false;      // MCU_CLK bits
+        if (!st25r_change_bits(0x2A, 0x80, 0)) return false;      // r_am on
+        if (!st25r_change_bits(0x01, 0x20, 0)) return false;     // aat_en
+        if (!st25r_change_bits(0x2A, 0, 0x80)) return false;     // r_am off
+        // External field detector thresholds
+        if (!st25r_write_reg(0x2A, 0x10 | 0x03)) return false;
+        if (!st25r_write_reg(0x2B, 0x02)) return false;
+        // Passive-target FDT and modulation defaults + EMD suppression
+        if (!st25r_change_bits(0x08, 0x50, 0xA0)) return false;
+        if (!st25r_write_reg(0x29, 0x5F)) return false;
+        if (!st25r_change_bits(0x05, 0x40, 0)) return false;
+        // Antenna tuning control
+        if (!st25r_write_reg(0x26, 0x82)) return false;
+        if (!st25r_write_reg(0x27, 0x82)) return false;
+        if (!st25r_change_bits(0x02, 0x03, 0)) return false;     // field detector auto
+        if (!st25r_cmd(0xDB)) return false;                     // CLEAR_FIFO
+        // Interrupts: mask all but error, clear, osc on, unmask
+        if (!st25r_write_reg(0x16, 0xFF) || !st25r_write_reg(0x17, 0xFF) ||
+            !st25r_write_reg(0x18, 0x00) || !st25r_write_reg(0x19, 0xFF)) return false;
+        {
+            uint8_t d = 0;
+            (void)st25r_read_reg(0x1A, d); (void)st25r_read_reg(0x1B, d);
+            (void)st25r_read_reg(0x1C, d); (void)st25r_read_reg(0x1D, d);
+        }
+        if (!st25r_change_bits(0x02, 0x80, 0)) return false;      // en (oscillator)
+        delay_ms(5);
+        if (!st25r_write_reg(0x16, 0) || !st25r_write_reg(0x17, 0) ||
+            !st25r_write_reg(0x18, 0) || !st25r_write_reg(0x19, 0)) return false;
+        if (!st25r_cmd(0xD6)) return false;                     // ADJUST_REGULATORS
+        delay_ms(5);
+        return true;
+    }
+
     bool st25r_init_nfca_reader()
     {
-        st25r_cmd(0xD6);              // ADJUST_REGULATORS
-        delay_ms(5);
-        st25r_write_reg(0x02, 0x80);  // OP_CONTROL: osc only
-        delay_ms(10);
-        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
-
-        st25r_write_reg(0x03, 0x08);  // ISO14443A initiator
-        st25r_write_reg(0x04, 0x00);  // 106kbps
-        st25r_write_reg(0x05, 0x00);  // standard parity
-        st25r_write_reg(0x09, 0x03);  // antenna drivers
-        st25r_write_reg(0x26, 0x80);  // mask osc irq
-        st25r_write_reg(0x0B, 0x08);
+        // Per-scan ISO14443A (re)configuration; the system-level setup runs
+        // once in st25r_vendor_boot() at open().  NOTE: the old body wrote
+        // 0x09=0x03 ("antenna drivers") and 0x26=0x80 ("mask osc irq") —
+        // those registers are actually STREAM_MODE and ANT_TUNE_A on this
+        // chip, so the writes corrupted the antenna tuning and left the
+        // transmitter silent.  Requirements preserved from the vendor's
+        // configure_nfc_a(): mode/bitrates, receiver configs (M5Unit-NFC
+        // stability defaults), B-space correlator + shoot protection, then
+        // the automatic-collision-avoidance field-on.
+        if (!st25r_cmd(0xC2)) return false;                      // STOP_ALL_ACTIVITIES
+        delay_ms(2);
+        {
+            uint8_t op = 0;
+            if (!st25r_read_reg(0x02, op)) return false;
+            if (!st25r_write_reg(0x02, static_cast<uint8_t>(op & ~0x48u))) return false; // tx/rx off
+        }
+        st25r_write_reg(0x03, 0x08);   // ISO14443A initiator
+        st25r_write_reg(0x04, 0x00);   // 106kbps
+        st25r_write_reg(0x05, 0x40);   // standard parity + EMD suppression start bit
+        st25r_write_reg(0x0B, 0x08);   // RX config (M5Unit-NFC stability defaults)
         st25r_write_reg(0x0C, 0x2D);
         st25r_write_reg(0x0D, 0xD8);
         st25r_write_reg(0x0E, 0x22);
+        // B-space correlator + over/undershoot protection (vendor values)
+        if (!st25r_write_b(0x0C, 0x47)) return false;
+        if (!st25r_write_b(0x0D, 0x00)) return false;
+        if (!st25r_write_b(0x30, 0x40)) return false;
+        if (!st25r_write_b(0x31, 0x03)) return false;
+        if (!st25r_write_b(0x32, 0x40)) return false;
+        if (!st25r_write_b(0x33, 0x03)) return false;
 
-        st25r_cmd(0xC8);              // NFC_INITIAL_FIELD_ON
+        st25r_cmd(0xC8);              // NFC_INITIAL_FIELD_ON (automatic RF collision avoid)
         delay_ms(10);
         {
             uint8_t op = 0x80;
