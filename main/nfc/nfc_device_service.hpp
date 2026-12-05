@@ -1301,10 +1301,15 @@ public:
 
                 // First I2C connect: force a short Grove power-cycle to recover
                 // from stale peripheral state after previous EMU/reader mode.
+                // Isolate the Grove pins first: an unpowered module back-loads
+                // SDA/SCL and stalls I2C1, which would make the rail-enable
+                // write fail and leave the module unpowered forever.
+                NfcTransportFactory::grove_gpio_enable_bcm(4, false);
                 NfcTransportFactory::set_grove_5v(false);
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                NfcTransportFactory::grove_gpio_enable_bcm(4, true);
                 NfcTransportFactory::set_grove_5v(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                NfcTransportFactory::grove_gpio_enable_bcm(4, true);
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
                 i2c_device_ = std::make_unique<I2cGroveNfcDevice>();
