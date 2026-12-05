@@ -47,6 +47,24 @@ else:
 os.environ["SDK_PATH"] = str(sdk_path)
 os.environ["EXT_COMPONENTS_PATH"] = str(sdk_path.parent / "ext_components")
 
+# The Kconfig tool receives a single --defaults file (config_defaults.mk) and
+# never reads config_tmp.mk, so the project-mandated LVGL options written above
+# (fbdev/evdev/NEON) were silently dropped on fresh checkouts — producing a
+# binary that hangs before the UI comes up. Merge config_tmp.mk into the
+# defaults so every clean build resolves the required display/input drivers.
+if os.path.exists("build/config/config_tmp.mk") and "CONFIG_DEFAULT_FILE" not in os.environ:
+    merged_defaults = "build/config/merged_defaults.mk"
+    try:
+        with open("config_defaults.mk") as base, \
+             open("build/config/config_tmp.mk") as tmp, \
+             open(merged_defaults, "w") as out:
+            out.write(base.read())
+            out.write("\n")
+            out.write(tmp.read())
+        os.environ["CONFIG_DEFAULT_FILE"] = os.path.abspath(merged_defaults)
+    except OSError:
+        pass
+
 env = SConscript(
     str(sdk_path / "tools" / "scons" / "project.py"),
     variant_dir=os.getcwd(),
