@@ -242,6 +242,22 @@ public:
         card.magic_type.clear();
         if (fd_ < 0) return false;
 
+        // The WS1850S re-latches its host-interface configuration on every
+        // hard reset and was observed on hardware to drift between the two
+        // I2C register-address encodings across power events.  With a stale
+        // encoding every transaction hits nonsense registers (ack'd
+        // garbage, dead scans).  Verify the version register each scan and
+        // re-detect + re-init whenever it stopped reading sanely.
+        {
+            uint8_t ver = 0;
+            const bool ok = reg_read(rc522_reg::VersionReg, ver);
+            if (!ok || ver == 0x00 || ver == 0xFF || ver != version_) {
+                if (!detect_register_format() || !init_reader()) {
+                    return false;
+                }
+            }
+        }
+
         stop_crypto();
         uint16_t atqa = 0;
         if (!picc_request_a(atqa)) {
