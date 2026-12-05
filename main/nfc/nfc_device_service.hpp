@@ -2070,7 +2070,8 @@ public:
             return {ProtocolKind::Iso14443A, ProtocolKind::Iso15693};
         }
         if (kind == DeviceKind::Rfid2Unit) {
-            // WS1850S/MFRC522 frontend: ISO14443A (MIFARE/NTAG/Ultralight) only.
+            // WS1850S/MFRC522 frontend: ISO14443A (MIFARE/NTAG/Ultralight)
+            // read/write; ISO14443B is detection-only.
             return {ProtocolKind::Iso14443A};
         }
         if (kind == DeviceKind::UHFReader) {
